@@ -94,23 +94,29 @@ def resolve_dynamic_risk_tier(
     hwm: float,
     tiers: Sequence[tuple[float, float]] | Sequence[Sequence[float]] | None,
     default_frac: float,
+    *,
+    realized_capital: float | None = None,
+    drawdown_throttle: bool = False,
 ) -> float:
-    """Resolve active single-trade risk fraction from HWM dynamic risk tiers.
+    """Resolve active single-trade risk fraction from HWM tiers and optional realized-drawdown governor.
 
     Tiers are ordered ``(upper_equity_bound, risk_frac)`` pairs. When ``hwm``
     exceeds all upper bounds, the last (most conservative) tier applies.
+    When ``drawdown_throttle=True``, scales smoothly by ``max(0.5, 1 - 2 * DD_real)``.
     Shared by ``Broker``, ``LiveRunner``, and Telegram ``/risk`` reporting.
     """
-    if not tiers:
-        return float(default_frac)
     hwm_val = float(hwm)
-    last_frac = float(default_frac)
-    for pair in tiers:
-        bound, frac = float(pair[0]), float(pair[1])
-        last_frac = frac
-        if hwm_val <= bound:
-            return frac
-    return last_frac
+    base_frac = float(default_frac)
+    if tiers:
+        for pair in tiers:
+            bound, frac = float(pair[0]), float(pair[1])
+            base_frac = frac
+            if hwm_val <= bound:
+                break
+    if drawdown_throttle and realized_capital is not None and hwm_val > 0.0:
+        dd_real = max(0.0, 1.0 - max(0.0, float(realized_capital)) / hwm_val)
+        base_frac *= max(0.65, 1.0 - dd_real)
+    return base_frac
 
 
 @dataclass(frozen=True)

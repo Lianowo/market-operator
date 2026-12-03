@@ -60,6 +60,8 @@ GZIP_LEVEL = 6
 CONSOLE_LOG_NAMES = (
     "live_stdout.log",
     "live_stderr.log",
+    "tg_bot_stdout.log",
+    "tg_bot_stderr.log",
     "watchdog.log",
     "storage_gc.log",
     "supervisor.log",
@@ -654,6 +656,26 @@ def _compress_cold_reports(
     return acts
 
 
+def _active_candle_grans() -> set[str]:
+    """从 config/dual_core.json 推导当前运行期使用的 K 线缓存粒度集合(如 {'1H', '2H', '4H'})。"""
+    cfg_p = ROOT / "config" / "dual_core.json"
+    if not cfg_p.exists():
+        return set()
+    try:
+        ex = (json.loads(cfg_p.read_text(encoding="utf-8")) or {}).get("execution") or {}
+    except (OSError, ValueError):
+        return set()
+    keys = (
+        "crypto_granularity",
+        "elastic_crypto_granularity",
+        "elastic_slow_crypto_granularity",
+        "rwa_granularity",
+        "rwa_continuous_granularity",
+        "elastic_slow_rwa_granularity",
+    )
+    return {str(ex[k]).strip().upper() for k in keys if ex.get(k)}
+
+
 def _clean_candles(
     rt_dir: Path,
     now: float,
@@ -677,15 +699,22 @@ def _clean_candles(
             )
         except (OSError, ValueError):
             live_syms = set()
+    active_grans = _active_candle_grans()
     for p in sorted(list(candles.glob("*.json.gz")) + list(candles.glob("*.json"))):
-        sym = p.name.split("_")[0]
-        if sym in live_syms:
+        stem = p.name[:-8] if p.name.endswith(".json.gz") else p.name[:-5]
+        sym, _, gran_raw = stem.rpartition("_")
+        if not sym:
+            sym, gran_raw = stem, ""
+        gran = gran_raw.upper()
+        deprecated_gran = bool(active_grans and gran and gran not in active_grans)
+        if sym in live_syms and not deprecated_gran:
             continue
         if (now - p.stat().st_mtime) / SECONDS_PER_DAY < args.candle_stale_days:
             continue
         if not dry:
             p.unlink()
-        acts.append(f"✔ 删除退市/过期品种缓存 {p.name}")
+        reason = "废弃粒度缓存" if deprecated_gran else "退市/过期品种缓存"
+        acts.append(f"✔ 删除{reason} {p.name}")
     return acts
 
 

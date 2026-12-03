@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "market-operator"
-version = "0.1.0"
-description = "Causal market-structure cognition and falsifiable trading research system for crypto USDT perpetuals"
+version = "4.0.0"
+description = "Pure-OHLC cross-market unified-collateral orthogonal penta-core trading system"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26", "pandas>=2.0", "Pillow>=10.0", "requests>=2.31", "tzdata>=2024.1"]
 

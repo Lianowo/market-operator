@@ -512,8 +512,16 @@ def resolve_via_yahoo(
                     diff=diff,
                 )
 
-    # 2c. Yahoo Search + 对 (Derivatives)/GDS 包装自动解包一次二跳查询
-    quotes = _yahoo_search(sess, base)
+    # 2c. Yahoo Search + 连写财团双字母前缀分词(如 SKHYNIX -> SK HYNIX) + (Derivatives)/GDS 解包二跳查询
+    search_queries = [base]
+    m_pref = re.match(r"^([A-Z]{2})([A-Z]{4,})$", base)
+    if m_pref:
+        search_queries.append(f"{m_pref.group(1)} {m_pref.group(2)}")
+    quotes: list[dict[str, Any]] = []
+    for sq in search_queries:
+        for q in _yahoo_search(sess, sq):
+            if q not in quotes:
+                quotes.append(q)
     hit = _match_from_quotes(
         symbol, quotes, check_name=True, query_key=base,
         bitget_px=bitget_px, fx_rates=fx_rates, cals=cals, sess=sess, tol=tol,

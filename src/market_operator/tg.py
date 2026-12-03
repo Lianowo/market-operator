@@ -81,6 +81,11 @@ _WATCH_REASONS: Mapping[str, str] = MappingProxyType({
     "WATCH_NEAR_BOUNCE": "近价区触及后企稳确认",
     "N_fill_expiry": "等待期限已过",
     "position_exit": "持仓离场，关联关注作废",
+    "PORTFOLIO_CAP": "组合风险容量已满",
+    "TF_CAP": "当前周期风险容量已满",
+    "DIRECTIONAL_CAP": "同向净风险额度已满",
+    "FACTOR_BURST_CAP_1H": "1h 同向因子并发已达上限",
+    "FACTOR_BURST_CAP_4H": "4h 同向因子并发已达上限",
 })
 
 _FILL_NOTE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
@@ -88,6 +93,14 @@ _FILL_NOTE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("LEVEL_REJECTED e3_market", "REJECT (刺穿拒绝) | 市价"),
     ("breakout_accepted_market", "ACCEPT 市价"),
     ("level_rejected_market", "REJECT 市价"),
+    ("full_tp_exit|exchange target fill", "交易所全仓止盈成交"),
+    ("partial_exit|exchange target fill", "交易所半仓止盈成交"),
+    ("SCALE_PROMOTED", "仓位升格(切换至更高周期)"),
+    ("FAILED_BREAKOUT_REENTRY", "假突破重返离场"),
+    ("OPPOSING_AUCTION_EXIT", "对侧拍卖反压离场"),
+    ("CHOCH_ORIGIN_BROKEN", "结构起源破位离场"),
+    ("PRICE_LOCK|giveback_exhausted", "实时锁利回撤耗尽离场"),
+    ("LOCK_EXIT", "锁利回撤预算耗尽离场"),
     ("v21|sub_bar_partial_exit_on_arm", "锁利减仓并移至保本"),
     ("v21|sub_bar_opp_lock", "对侧锁利"),
 )

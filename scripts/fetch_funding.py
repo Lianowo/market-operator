@@ -53,7 +53,7 @@ MANIFEST_PATH = DATA_DIR / "manifest.json"
 FAPI = "https://fapi.binance.com/fapi/v1/fundingRate"
 BITGET_FUNDING = "https://api.bitget.com/api/v2/mix/market/history-fund-rate"
 PRODUCT_TYPE = "USDT-FUTURES"
-LIVE_CONFIG = ROOT / "config" / "live.json"
+LIVE_CONFIG = ROOT / "config" / "dual_core.json"
 
 PAGE_LIMIT = 1000
 BITGET_PAGE_LIMIT = 100          # 交易所上限:pageSize 最大 100(实测)
@@ -180,11 +180,11 @@ def fetch_funding_bitget(
 
 
 def rwa_universe(min_volume: float | None = None) -> list[str]:
-    """按 live.json 的 RWA 成交额门槛,返回当前在宇宙里的 RWA 合约(公开接口)。"""
+    """按 dual_core.json 的 RWA 成交额门槛,返回当前在宇宙里的 RWA 合约(公开接口)。"""
     if min_volume is None:
         try:
             uni = json.loads(LIVE_CONFIG.read_text(encoding="utf-8")).get("universe") or {}
-            min_volume = float((uni.get("rwa") or {}).get("min_usdt_volume_24h") or 0.0)
+            min_volume = float(uni.get("rwa_min_usdt_volume_24h", (uni.get("rwa") or {}).get("min_usdt_volume_24h", 0.0)) or 0.0)
         except (OSError, ValueError):
             min_volume = DEFAULT_RWA_MIN_VOL
     client = BitgetLiveClient(None, product_type=PRODUCT_TYPE)

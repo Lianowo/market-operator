@@ -14,7 +14,6 @@ from pathlib import Path
 import pytest
 
 from market_operator import sessions as S
-from market_operator.engine import rwa_session_entry_block
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -128,8 +127,7 @@ def test_unassigned_symbols_fall_back_to_weekday_only():
 
 
 def test_24x7_tokens_and_crypto_are_never_gated():
-    assert rwa_session_entry_block(False, _ts(2026, 11, 22, 10, 0),
-                                   symbol="BTCUSDT") is None
+    assert S.block_reason(False, "BTCUSDT", _ts(2026, 11, 22, 10, 0)) is None
 
 
 def test_dead_bar_and_closed_reason_codes():
@@ -206,8 +204,7 @@ def test_rwa_structural_patterns_and_unassigned_fallback():
     assert S.calendar_for("UNKNOWNRWAUSDT", CFG, overrides={}, assignments={}) == "weekday_only"
     assert _in("weekday_only", _ts(2026, 11, 22, 10, 0)) is False      # 周六
     assert _in("weekday_only", _ts(2026, 11, 18, 3, 0)) is True        # 周三
-    assert rwa_session_entry_block(False, _ts(2026, 11, 22, 10, 0),
-                                   symbol="BTCUSDT") is None
+    assert S.block_reason(False, "BTCUSDT", _ts(2026, 11, 22, 10, 0)) is None
 
 
 def test_quiet_window_blocks_collapsed_activity():

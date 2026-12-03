@@ -44,10 +44,15 @@ class NotificationError(MarketOperatorError):
 class RateLimitError(NotificationError):
     """Upstream rate-limit response carrying a bounded retry delay."""
 
-    def __init__(self, method: str, retry_after: float) -> None:
+    def __init__(self, method: str, retry_after: float | None = None) -> None:
         self.method = str(method)
-        self.retry_after = float(retry_after)
-        super().__init__(f"{self.method} 限流(HTTP 429), 建议等待 {self.retry_after:.0f}s")
+        self.retry_after = float(retry_after) if retry_after is not None else 1.0
+        msg = (
+            self.method
+            if retry_after is None
+            else f"{self.method} 限流(HTTP 429), 建议等待 {self.retry_after:.0f}s"
+        )
+        super().__init__(msg)
 
 
 class LockAcquisitionError(MarketOperatorError):

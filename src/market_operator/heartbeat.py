@@ -500,6 +500,14 @@ class HeartbeatGuard(threading.Thread):
     def ensure_protection(self) -> dict[str, int]:
         """核对每个本地持仓在交易所是否仍有自有止损单(TPSL),缺失即补挂。"""
         runner = self.runner
+        custom_guard = getattr(runner, "ensure_stop_protection", None)
+        if callable(custom_guard):
+            try:
+                res = custom_guard(alert_prefix="心跳看护")
+                return dict(res) if isinstance(res, Mapping) else {"checked": 0, "placed": 0, "missing": 0, "errors": 0}
+            except Exception as exc:
+                self._journal("hb_protect_error", {"why": str(exc)[:160]})
+                return {"checked": 0, "placed": 0, "missing": 0, "errors": 1}
         out = {"checked": 0, "placed": 0, "missing": 0, "errors": 0}
         if getattr(runner, "mode", "") != "live":
             return out
@@ -579,7 +587,8 @@ class HeartbeatGuard(threading.Thread):
         if stalled and age is not None:
             if self._stall_since is None:
                 self._stall_since = time.time()
-                pos_n = len(getattr(runner, "positions", {}) or {})
+                pos_fn = getattr(runner, "active_position_count", None)
+                pos_n = int(pos_fn()) if callable(pos_fn) else len(getattr(runner, "positions", {}) or {})
                 self._journal(
                     "hb_stall",
                     {
@@ -609,7 +618,9 @@ class HeartbeatGuard(threading.Thread):
             return
         if stalled_s < self.self_fence_s:
             return
-        if not getattr(self.runner, "positions", None):
+        pos_fn = getattr(self.runner, "active_position_count", None)
+        pos_n = int(pos_fn()) if callable(pos_fn) else len(getattr(self.runner, "positions", {}) or {})
+        if pos_n <= 0:
             return
         self._fenced = True
         self._journal("hb_self_fence", {"stalled_s": round(stalled_s, 1)})

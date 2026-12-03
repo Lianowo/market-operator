@@ -1,0 +1,316 @@
+{
+  "version": "market-operator-v4.0-penta-core",
+  "description": "Minimal Production Pure-OHLC Cross-Market Unified-Collateral Orthogonal Penta-Core: 5 Orthogonal Pillars — Kinetic (3-Primitive Skyline Breakout + Centered Lambda Conviction) + Cohesive LeaderLag (Zero-Hardcoded Cross-Asset Shock Propagation) + Elastic Fast (1H/2H Panic-Dip) + Elastic Slow (4H/4H Macro Pullback Hedge) + Cascade (Contiguous 5-Bar Institutional Execution Cascade Drift, runs LAST with zero slot crowding), sharing 100% Unified Collateral with 100% Independent Per-Sleeve Slot Budgets.",
+  "architecture": "unified",
+  "default_profile": "steady",
+  "sleeve_order": ["kinetic", "leader_lag", "elastic_fast", "elastic_slow", "cascade"],
+  "strategy": {
+    "win_imp": 40,
+    "min_pool_age": 6,
+    "lam_threshold": 0.25,
+    "phi_threshold": 0.25,
+    "kinetic_stop_atr_pad": 0.05,
+    "kinetic_rr": 3.0,
+    "kinetic_tp1_r": 1.0,
+    "kinetic_tp1_frac": 1.0,
+    "kinetic_stop_shift_r": null,
+    "kinetic_max_hold": 120,
+    "elastic_slow_horizons": [30, 72],
+    "elastic_tanh_scale": 0.65,
+    "elastic_ema_span": 10,
+    "elastic_slow_threshold": 0.35,
+    "elastic_dip_atr": 1.2,
+    "elastic_stop_atr": 2.0,
+    "elastic_tp_r": 1.0,
+    "elastic_max_hold": 60,
+    "ll_shock_th": 1.35,
+    "ll_lag_max": 0.40,
+    "ll_min_cohesion": 0.50,
+    "ll_stop_atr": 2.0,
+    "ll_tp_r": 1.2,
+    "ll_max_hold": 20,
+    "ll_corr_win": 60,
+    "ll_leader_count": 3,
+    "cascade_k_bars": 5,
+    "cascade_cum_atr_th": 3.6,
+    "cascade_stop_atr": 2.0,
+    "cascade_tp_r": 3.0,
+    "cascade_max_hold": 60,
+    "cascade_contiguous_only": true,
+    "kinetic_conviction_sizing": true,
+    "min_stop_cost_mult": 8.0
+  },
+  "unified": {
+    "portfolio_stop_risk_frac": 0.48,
+    "directional_stop_risk_frac": 0.30,
+    "tiers_scale": null
+  },
+  "sleeves": {
+    "kinetic": {
+      "kind": "kinetic",
+      "risk_frac": 0.014,
+      "max_positions": 6,
+      "max_per_ac": 4,
+      "max_same_dir_per_ac": 2,
+      "tp_r": 3.0,
+      "max_hold": 120,
+      "enabled": true
+    },
+    "leader_lag": {
+      "kind": "leader_lag",
+      "risk_frac": 0.014,
+      "max_positions": 4,
+      "max_per_ac": 4,
+      "max_same_dir_per_ac": 2,
+      "tp_r": 1.2,
+      "max_hold": 20,
+      "enabled": true
+    },
+    "elastic_fast": {
+      "kind": "elastic_fast",
+      "risk_frac": 0.012,
+      "max_positions": 6,
+      "max_per_ac": 4,
+      "max_same_dir_per_ac": 2,
+      "tp_r": 1.0,
+      "max_hold": 60,
+      "enabled": true
+    },
+    "elastic_slow": {
+      "kind": "elastic_slow",
+      "risk_frac": 0.010,
+      "max_positions": 6,
+      "max_per_ac": 4,
+      "max_same_dir_per_ac": 2,
+      "tp_r": 1.0,
+      "max_hold": 60,
+      "enabled": true
+    },
+    "cascade": {
+      "kind": "cascade",
+      "risk_frac": 0.010,
+      "max_positions": 3,
+      "max_per_ac": 3,
+      "max_same_dir_per_ac": 2,
+      "tp_r": 3.0,
+      "max_hold": 60,
+      "enabled": true
+    }
+  },
+  "sub_ledgers": {
+    "kinetic": {
+      "weight": 0.70,
+      "risk_frac": 0.014,
+      "max_positions": 6,
+      "max_per_ac": 4,
+      "max_same_dir_per_ac": 2,
+      "portfolio_stop_risk_frac": 0.22,
+      "directional_stop_risk_frac": 0.14
+    },
+    "elastic": {
+      "weight": 0.30,
+      "risk_frac": 0.014,
+      "max_positions": 6,
+      "max_per_ac": 4,
+      "max_same_dir_per_ac": 2,
+      "portfolio_stop_risk_frac": 0.22,
+      "directional_stop_risk_frac": 0.14
+    }
+  },
+  "profiles": {
+    "steady": {
+      "risk_frac": 0.014,
+      "max_same_dir_per_ac": 2,
+      "runtime": { "max_daily_loss_frac": 0.06 },
+      "unified": {
+        "portfolio_stop_risk_frac": 0.48,
+        "directional_stop_risk_frac": 0.30
+      },
+      "sleeves": {
+        "kinetic": { "risk_frac": 0.014 },
+        "leader_lag": { "risk_frac": 0.014 },
+        "elastic_fast": { "risk_frac": 0.012 },
+        "elastic_slow": { "risk_frac": 0.010 },
+        "cascade": { "risk_frac": 0.010 }
+      }
+    },
+    "conservative": {
+      "risk_frac": 0.010,
+      "max_same_dir_per_ac": 2,
+      "runtime": { "max_daily_loss_frac": 0.05 },
+      "unified": {
+        "portfolio_stop_risk_frac": 0.36,
+        "directional_stop_risk_frac": 0.22
+      },
+      "sleeves": {
+        "kinetic": { "risk_frac": 0.010 },
+        "leader_lag": { "risk_frac": 0.010 },
+        "elastic_fast": { "risk_frac": 0.0085 },
+        "elastic_slow": { "risk_frac": 0.007 },
+        "cascade": { "risk_frac": 0.007 }
+      }
+    },
+    "growth": {
+      "risk_frac": 0.020,
+      "max_same_dir_per_ac": 2,
+      "portfolio_stop_risk_frac": 0.28,
+      "directional_stop_risk_frac": 0.16,
+      "runtime": { "max_daily_loss_frac": 0.08 },
+      "unified": {
+        "portfolio_stop_risk_frac": 0.54,
+        "directional_stop_risk_frac": 0.34
+      },
+      "sleeves": {
+        "kinetic": { "risk_frac": 0.020 },
+        "leader_lag": { "risk_frac": 0.020 },
+        "elastic_fast": { "risk_frac": 0.016 },
+        "elastic_slow": { "risk_frac": 0.014 },
+        "cascade": { "risk_frac": 0.015 }
+      }
+    },
+    "small_account": {
+      "risk_frac": 0.040,
+      "max_same_dir_per_ac": 2,
+      "portfolio_stop_risk_frac": 0.42,
+      "directional_stop_risk_frac": 0.24,
+      "runtime": { "max_daily_loss_frac": 0.12 },
+      "dynamic_risk_tiers": [
+        [2500.0, 0.040],
+        [15000.0, 0.030],
+        [50000.0, 0.020],
+        [1000000000.0, 0.014]
+      ],
+      "unified": {
+        "portfolio_stop_risk_frac": 0.64,
+        "directional_stop_risk_frac": 0.40,
+        "tiers_scale": [
+          [2500.0, 1.00],
+          [15000.0, 0.75],
+          [50000.0, 0.50],
+          [1000000000.0, 0.35]
+        ]
+      },
+      "sleeves": {
+        "kinetic": { "risk_frac": 0.035 },
+        "leader_lag": { "risk_frac": 0.035 },
+        "elastic_fast": { "risk_frac": 0.028 },
+        "elastic_slow": { "risk_frac": 0.022 },
+        "cascade": { "risk_frac": 0.025 }
+      }
+    },
+    "small_account_turbo": {
+      "risk_frac": 0.040,
+      "max_same_dir_per_ac": 2,
+      "portfolio_stop_risk_frac": 0.46,
+      "directional_stop_risk_frac": 0.28,
+      "runtime": { "max_daily_loss_frac": 0.15 },
+      "dynamic_risk_tiers": [
+        [5000.0, 0.040],
+        [25000.0, 0.030],
+        [100000.0, 0.020],
+        [1000000000.0, 0.014]
+      ],
+      "unified": {
+        "portfolio_stop_risk_frac": 0.68,
+        "directional_stop_risk_frac": 0.42,
+        "tiers_scale": [
+          [5000.0, 1.00],
+          [25000.0, 0.75],
+          [100000.0, 0.50],
+          [1000000000.0, 0.35]
+        ]
+      },
+      "sleeves": {
+        "kinetic": { "risk_frac": 0.038 },
+        "leader_lag": { "risk_frac": 0.038 },
+        "elastic_fast": { "risk_frac": 0.030 },
+        "elastic_slow": { "risk_frac": 0.025 },
+        "cascade": { "risk_frac": 0.028 }
+      }
+    },
+    "high_wr": {
+      "architecture": "partitioned",
+      "risk_frac": 0.014,
+      "max_same_dir_per_ac": 2,
+      "sub_ledgers": {
+        "kinetic": { "weight": 0.50 },
+        "elastic": { "weight": 0.50 }
+      },
+      "strategy": {
+        "kinetic_tp1_r": 1.0,
+        "kinetic_tp1_frac": 0.40,
+        "kinetic_stop_shift_r": -0.5,
+        "kinetic_rr": 3.5
+      }
+    },
+    "small_account_hiwr": {
+      "architecture": "partitioned",
+      "risk_frac": 0.040,
+      "max_same_dir_per_ac": 2,
+      "portfolio_stop_risk_frac": 0.42,
+      "directional_stop_risk_frac": 0.24,
+      "dynamic_risk_tiers": [
+        [2500.0, 0.040],
+        [15000.0, 0.030],
+        [50000.0, 0.020],
+        [1000000000.0, 0.014]
+      ],
+      "sub_ledgers": {
+        "kinetic": { "weight": 0.50 },
+        "elastic": { "weight": 0.50 }
+      },
+      "strategy": {
+        "kinetic_tp1_r": 1.0,
+        "kinetic_tp1_frac": 0.40,
+        "kinetic_stop_shift_r": -0.5,
+        "kinetic_rr": 3.5
+      }
+    }
+  },
+  "execution": {
+    "leverage_cap": 20.0,
+    "taker_fee": 0.0006,
+    "maker_fee": 0.0002,
+    "slippage_per_side": 0.0002,
+    "funding_per_8h": 0.0001,
+    "position_mode": "hedge_mode",
+    "crypto_granularity": "4H",
+    "elastic_crypto_granularity": "1H",
+    "elastic_slow_crypto_granularity": "4H",
+    "rwa_granularity": "2H",
+    "rwa_continuous_granularity": "4H",
+    "elastic_slow_rwa_granularity": "4H",
+    "max_spread_bps_crypto": 15.0,
+    "max_spread_bps_rwa": 25.0,
+    "max_basis_bps_rwa": 100.0,
+    "max_quote_age_seconds": 60.0
+  },
+  "universe": {
+    "crypto_min_usdt_volume_24h": 1500000.0,
+    "rwa_min_usdt_volume_24h": 0.0,
+    "rwa_no_volume_filter": true,
+    "max_crypto_symbols": 80,
+    "max_rwa_symbols": 100,
+    "candle_history_bars": 220,
+    "rwa_candle_history_bars": 600
+  },
+  "runtime": {
+    "credentials_source": "config/secrets.env",
+    "paper_equity0": 500.0,
+    "poll_seconds": 15.0,
+    "universe_refresh_seconds": 3600.0,
+    "reconcile_seconds": 120.0,
+    "paper_dir": "runtime/dual_paper",
+    "live_dir": "runtime/dual",
+    "log_dir": "logs",
+    "notify_telegram": true,
+    "chart_on_fill": true,
+    "max_daily_loss_frac": 0.08,
+    "stall_seconds": 180.0,
+    "self_fence_seconds": 900.0,
+    "supervisor_poll_seconds": 30.0,
+    "supervisor_ok_seconds": 120.0,
+    "supervisor_stale_seconds": 300.0,
+    "max_restarts_per_hour": 6
+  }
+}

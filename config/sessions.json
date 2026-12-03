@@ -300,6 +300,11 @@
       "note": "港币计价港股合约命名族"
     },
     {
+      "pattern": "^(JP|KR|HK|TW|CN|SG|AU)[0-9]{2,4}USDT$",
+      "calendar": "asia_index_futures",
+      "note": "ISO-3166 亚太双字母国家码 + 指数成分数字命名族"
+    },
+    {
       "pattern": "^(EUR|GBP|AUD|NZD|USD|CAD|CHF|JPY|CNH|CNY|HKD|SGD|KRW|TWD|INR|BRL|MXN|ZAR|TRY|SEK|NOK|PLN)(EUR|GBP|AUD|NZD|USD|CAD|CHF|JPY|CNH|CNY|HKD|SGD|KRW|TWD|INR|BRL|MXN|ZAR|TRY|SEK|NOK|PLN)USDT$",
       "calendar": "fx",
       "note": "ISO-4217 6 字母即期外汇货币对命名族"

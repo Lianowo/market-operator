@@ -513,7 +513,13 @@ def block_reason(is_rwa: bool, symbol: str | None, ts_ms: int,
     if bar is not None and len(bar) >= 6:
         if float(bar[5]) <= 0.0 or float(bar[2]) <= float(bar[3]):
             return INACTIVE
-    cal = resolve_calendar(symbol, c, ov, assignments)[0]
+    cal, source = resolve_calendar(symbol, c, ov, assignments)
+    if (
+        (bool(ov.get("require_verified_rwa")) or bool(c.get("require_verified_rwa")))
+        and cal == DEFAULT_RWA
+        and source != "override"
+    ):
+        return CLOSED
     if not in_session(cal, int(ts_ms), c, overrides=ov):
         return CLOSED
     if bar is not None:

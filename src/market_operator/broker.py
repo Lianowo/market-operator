@@ -87,8 +87,71 @@ import requests
 
 from . import capacity
 from .exceptions import DataIntegrityError, ExchangeError
-from .hypothesis import entry_contract_error
 from .timeframes import MS_4H, MS_8H, MS_PER_HOUR
+
+
+def _entry_cost_error(
+    direction: int, entry: float, invalid: float, meta: Mapping[str, Any]
+) -> str | None:
+    """Check whether round-trip execution cost exceeds the allowed fraction of 1R."""
+    limit = meta.get("max_cost_frac")
+    if limit is None:
+        return None
+    try:
+        limit_f = float(limit)
+        if limit_f <= 0.0:
+            return None
+        entry_f, invalid_f = float(entry), float(invalid)
+        per_side = float(meta["cost_per_side"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return "INVALID_COST_CONSTRAINT"
+    if (
+        direction not in (-1, 1)
+        or not all(math.isfinite(x) for x in (entry_f, invalid_f, limit_f, per_side))
+        or entry_f <= 0.0
+        or per_side < 0.0
+    ):
+        return "INVALID_COST_CONSTRAINT"
+    risk = direction * (entry_f - invalid_f)
+    if risk <= 0.0 or (2.0 * per_side * entry_f) / risk > limit_f:
+        return "ENTRY_COST"
+    return None
+
+
+def entry_contract_error(
+    direction: int,
+    entry: float,
+    invalid: float,
+    target: float | None,
+    meta: Mapping[str, Any],
+    *,
+    at_execution: bool = False,
+) -> str | None:
+    """Self-consistency check at entry/fill time (pure price & friction geometry)."""
+    if not meta.get("bounded_entry"):
+        return _entry_cost_error(direction, entry, invalid, meta)
+    try:
+        entry_f, invalid_f = float(entry), float(invalid)
+    except (TypeError, ValueError):
+        return "BAD_INVALID"
+    if direction not in (-1, 1) or not (math.isfinite(entry_f) and math.isfinite(invalid_f)):
+        return "BAD_INVALID"
+    risk = direction * (entry_f - invalid_f)
+    if risk <= 0.0:
+        return "BAD_INVALID"
+    if meta.get("target_source") == "open_air":
+        return _entry_cost_error(direction, entry_f, invalid_f, meta)
+    wall = meta.get("structural_target", target)
+    if wall is None or not math.isfinite(float(wall)):
+        return "MISSING_STRUCTURE_TARGET"
+    room = direction * (float(wall) - entry_f)
+    if room <= 0.0:
+        return "TARGET_ALREADY_PASSED"
+    min_rr = float(meta.get("entry_min_rr", 0.0))
+    eff_min_rr = (0.75 * min_rr) if at_execution else min_rr
+    if room + 1e-9 * risk < eff_min_rr * risk:
+        return "INSUFFICIENT_REMAINING_RR"
+    return _entry_cost_error(direction, entry_f, invalid_f, meta)
 
 MS_1H = MS_PER_HOUR
 
@@ -244,6 +307,29 @@ class RestingLimitOrder:
     wait_bars: int = 0
 
 
+def protective_stop_level(
+    direction: int,
+    entry: float,
+    invalid: float,
+    init_risk: float,
+    hard_stop_r_mult: float = 1.0,
+) -> float:
+    """计算盘中/交易所原生灾难硬止损价(回放 Broker 与实盘 LiveRunner 唯一共享纯函数):
+    - 未达保本前(d * (invalid - entry) < 0): 挂在 invalid 外侧 (hard_stop_r_mult - 1) * init_risk 处;
+    - 达保本或顺势浮盈拐点后(d * (invalid - entry) >= 0): 与结构防线 invalid 完全合一;
+    - 默认 hard_stop_r_mult=1.0 时逐位恒等于 invalid。
+    """
+    d = int(direction)
+    inv_f = float(invalid)
+    entry_f = float(entry)
+    mult = max(1.0, float(hard_stop_r_mult))
+    risk_0 = max(0.0, float(init_risk))
+    if mult <= 1.0 + 1e-9 or risk_0 <= 0.0 or float(d) * (inv_f - entry_f) >= 0.0:
+        return inv_f
+    raw = inv_f - float(d) * (mult - 1.0) * risk_0
+    return max(entry_f * 0.05, raw) if d > 0 else raw
+
+
 @dataclass
 class _AcctPosition:
     """经纪商侧仓位(数量、加权均价、计提资金费)。"""
@@ -260,6 +346,7 @@ class _AcctPosition:
     invalid: float | None = None  # 当前结构失效位置;组合风险预算的真实输入
     decision_ts: int = 0       # OPEN 决策 bar 标签(保护性止损的因果锚,< fill ts)
     adds_done: int = 0         # 已执行顺势金字塔加仓次数(严控上限 <= 1)
+    init_risk: float = 0.0     # 初始 1R 价格距离(供双层灾难硬止损共享计算)
 
 
 def _normalize_funding_table(
@@ -287,6 +374,7 @@ class Broker:
                  portfolio_stop_risk_frac: float | None = None,
                  tf_stop_risk_frac_by_tf: Mapping[str, float] | None = None,
                  dynamic_risk_tiers: Sequence[Sequence[float]] | None = None,
+                 drawdown_throttle: bool = False,
                  capacity_mode: str = capacity.ADMISSION_FULL_COST,
                  funding_rates: Mapping[str, Sequence[Sequence[float]]] | None = None,
                  slippage_by_symbol: Mapping[str, float] | None = None,
@@ -296,7 +384,8 @@ class Broker:
                  factor_burst_cap_1h: int = 0,
                  factor_burst_cap_4h: int = 0,
                  corr_size_fn: Callable[[Broker, str, int], float] | None = None,
-                 max_eff_size_mult: float | None = None) -> None:
+                 max_eff_size_mult: float | None = None,
+                 hard_stop_r_mult: float = 1.0) -> None:
         if cost_multiplier <= 0.0:
             raise ValueError("cost_multiplier must be positive")
         self.initial_equity = float(equity)
@@ -324,6 +413,7 @@ class Broker:
             [(float(t[0]), float(t[1])) for t in dynamic_risk_tiers]
             if dynamic_risk_tiers else None
         )
+        self.drawdown_throttle = bool(drawdown_throttle)
         self.corr_size_fn = corr_size_fn
         if max_eff_size_mult is not None and float(max_eff_size_mult) <= 0.0:
             raise ValueError("max_eff_size_mult must be positive")
@@ -359,6 +449,7 @@ class Broker:
         self._seq = 0
         self.factor_burst_cap_1h = max(0, int(factor_burst_cap_1h or 0))
         self.factor_burst_cap_4h = max(0, int(factor_burst_cap_4h or 0))
+        self.hard_stop_r_mult = max(1.0, float(hard_stop_r_mult))
         self._burst_fills_1h: dict[tuple[str, int, int], int] = {}
         self._burst_fills_4h: dict[tuple[str, int, int], int] = {}
 
@@ -626,11 +717,18 @@ class Broker:
         return hwm
 
     def current_risk_frac(self) -> float:
-        """基于历史最高已落袋本金(High-Water Mark)的单向降档阶梯动态单笔风险率;禁止回撤期逆向升档加仓。"""
-        if not self.dynamic_risk_tiers:
+        """基于历史最高已落袋本金(High-Water Mark)的阶梯单笔风险率及内生回撤平滑调节器。"""
+        tiers = getattr(self, "dynamic_risk_tiers", None)
+        dd_on = bool(getattr(self, "drawdown_throttle", False))
+        if not tiers and not dd_on:
             return self.risk_frac
+        hwm = self._update_peak_cash()
         return capacity.resolve_dynamic_risk_tier(
-            self._update_peak_cash(), self.dynamic_risk_tiers, self.risk_frac
+            hwm,
+            tiers,
+            self.risk_frac,
+            realized_capital=self.risk_capital() if dd_on else None,
+            drawdown_throttle=dd_on,
         )
 
     def risk_capital(self) -> float:
@@ -927,7 +1025,8 @@ class Broker:
         pos = _AcctPosition(symbol=sym, direction=d, qty=qty, open_qty=qty,
                             entry=price, trade_id=trade_id, opened_ts=ts,
                             last_funding_ts=ts, invalid=float(od.invalid),
-                            decision_ts=int(od.armed_at_ts))
+                            decision_ts=int(od.armed_at_ts),
+                            init_risk=risk_per_unit)
         self.positions[sym] = pos
         self.last_mark[sym] = price
         self._record_factor_burst_fill(sym, ts, d)
@@ -1117,7 +1216,8 @@ class Broker:
         pos = _AcctPosition(symbol=sym, direction=d, qty=qty, open_qty=qty,
                             entry=price, trade_id=trade_id, opened_ts=ts,
                             last_funding_ts=ts, invalid=float(po.invalid),
-                            decision_ts=po.decision_ts)
+                            decision_ts=po.decision_ts,
+                            init_risk=risk_per_unit)
         self.positions[sym] = pos
         self.last_mark[sym] = price
         self._record_factor_burst_fill(sym, ts, d)
@@ -1272,9 +1372,11 @@ class Broker:
         pos = self.positions.get(symbol)
         if pos is None:
             return None
-        stop = pos.invalid
-        if stop is None or not (math.isfinite(stop) and stop > 0):
+        inv_raw = pos.invalid
+        if inv_raw is None or not (math.isfinite(inv_raw) and inv_raw > 0):
             raise AssertionError("active position has no executable protective stop")
+        init_r = pos.init_risk if pos.init_risk > 0.0 else abs(pos.entry - inv_raw)
+        stop = protective_stop_level(pos.direction, pos.entry, inv_raw, init_r, self.hard_stop_r_mult)
         breached = low <= stop if pos.direction > 0 else high >= stop
         if not breached:
             return None
@@ -1370,7 +1472,8 @@ class Broker:
         return upnl
 
     def funding_accrued(self) -> float:
-        return sum(p.funding_acc for p in self.positions.values())
+        positions = getattr(self, "positions", None) or {}
+        return sum(p.funding_acc for p in positions.values())
 
     def equity_mtm(self) -> float:
         """realized_cash + Σ未实现盈亏 − Σ已计提未结算资金费。"""
