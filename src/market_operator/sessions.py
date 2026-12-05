@@ -1,50 +1,43 @@
-"""非加密(RWA)合约的交易时段日历:按底层市场的**规则**判定"能不能新开仓"。
+"""Rule-derived trading-session calendars for non-crypto (RWA) perpetuals.
 
-问题:Bitget 的 ``isRwa`` 只标出"非加密",**不区分股票/商品/指数/外汇**。同一个
-非加密宇宙里,美股现货(NYSE/Nasdaq)、CME 期货(Gold/CL/ES)、即期外汇、港股、
-日股、韩股、台股的开收盘与节假日完全不同。改动前的实现把全部非加密合约塞进
-一条硬编码的"周五 21:00 UTC ~ 周日 22:00 UTC"周末窗口:
-
-* 没有夏令时修正 —— 美东 16:00 收盘在夏令时是 20:00 UTC,旧窗口 20:00-21:00 UTC
-  这段死水仍放行开仓;
-* 没有节假日/半日市 —— 感恩节、圣诞前夜 13:00 ET 之后仍是工作日,旧窗口放行;
-* 商品/指数/外汇被错误地当成美股现货关闭 —— 它们真实交易约 23 小时/日,
-  于是系统在大部分可交易时段拒绝开仓("不能正常交易")。
-
-设计纪律(与仓库既有口径一致):
-
-* **代码里没有固定标的、没有固定年月日**。节假日由交易所规则推导
-  (:func:`us_equity_dates`):第 n 个星期几、复活节推算法、观察日平移、
-  半日市规则;公元纪年可无限延伸,不会因为"写死了 2026-2028"而过期。
-* **标的 → 日历** 只按"命名族"规则解析(外汇货币对形状、``HKD`` 后缀、
-  ``TW`` 前缀),另外允许一份**运维覆盖文件**逐标的登记,便于新上架合约
-  不用改代码也不用改仓库配置。
-* 日历**形状**(窗口/时区/跨午夜会话)写在 ``config/sessions.json``,
-  那里只有结构常量,没有日期、没有 ticker。
-* 未登记的 RWA 标的一律走 ``weekday_only``(仅周末关闭),并在
-  :func:`describe` 里标出 ``source="default"``,供运维补齐;绝不静默假装
-  自己知道该标的属于哪个市场。
-
-本模块只做执行闸门(禁新开仓),**不参与任何策略语义**:
-- 只对 ``is_rwa=True`` 生效,原生加密保持 24x7;
-- 既有仓位的交易所原生止损/止盈照常全天候守护(调用方保证,本模块不碰);
-- 返回码沿用既有契约 ``RWA_MARKET_CLOSED`` / ``RWA_INACTIVE_SESSION``,
-  因此通知文案、计数器与历史账本口径不变。
+Design invariants:
+- Zero hardcoded calendar dates and zero hardcoded ticker symbols in source or
+  ``config/sessions.json``. Holidays and half-days are derived algorithmically
+  from exchange rules (nth weekday, Meeus/Jones/Butcher Easter, observed shifts).
+- Four-tier symbol-to-calendar resolution:
+  1. Operational overrides (``data/calendars/overrides.json``)
+  2. Structural naming-family regexes (``config/sessions.json`` patterns)
+  3. Price-verified learned assignments (``data/calendars/assignments.json``)
+  4. Safe ``weekday_only`` fallback
+- Cached configuration/override/assignment documents are frozen recursively
+  into read-only ``MappingProxyType`` / ``tuple`` views so callers cannot
+  accidentally mutate module-level caches.
+- Acts strictly as an entry gate for ``is_rwa=True`` contracts; native crypto
+  remains 24x7 and existing exchange-native stop/TP orders are unaffected.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from datetime import UTC, date, datetime, timedelta
+from datetime import time as _time
+from functools import lru_cache
 import json
+from pathlib import Path
 import re
 import statistics
 import time as _time_mod
-from collections.abc import Mapping, Sequence
-from datetime import date, datetime, time as _time, timedelta, timezone
-from functools import lru_cache
-from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from .timeframes import (
+    MS_PER_HOUR,
+    MS_PER_SECOND,
+    SECONDS_PER_DAY,
+    SECONDS_PER_HOUR,
+    SECONDS_PER_MINUTE,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "config" / "sessions.json"
@@ -57,10 +50,20 @@ LEGACY = "legacy_weekend"
 DEFAULT_RWA = "weekday_only"
 US_EQUITY_RULES = "us_equity"
 
-DAY_S = 86_400
+DAY_S = SECONDS_PER_DAY
+_DEFAULT_EARLY_CLOSE = "13:00"
+_DEFAULT_QUIET_MIN_SAMPLES = 5
+_DEFAULT_QUIET_FLOOR_FRAC = 0.35
+_WEEKEND_START_WEEKDAY = 5
+_LEGACY_FRI_CLOSE_HOUR_UTC = 21
+_LEGACY_SUN_OPEN_HOUR_UTC = 22
+_EPOCH_WEEKDAY_OFFSET = 3  # 1970-01-01 was Thursday (weekday == 3)
+_HOURS_PER_DAY = 24
+_MIN_BAR_FIELDS = 6
+
 _CONFIG_CACHE: tuple[Any, Mapping[str, Any] | None] = (None, None)
 _OVER_CACHE: tuple[Any, Mapping[str, Any] | None] = (None, None)
-_ASSIGN_CACHE: tuple[Any, Mapping[str, Any] | None] = (None, None)
+_ASSIGN_CACHE: tuple[Any, Mapping[str, str] | None] = (None, None)
 
 _LEGACY_FALLBACK: Mapping[str, Any] = MappingProxyType({
     "calendars": MappingProxyType({LEGACY: MappingProxyType({"legacy_weekend": True})}),
@@ -69,46 +72,61 @@ _LEGACY_FALLBACK: Mapping[str, Any] = MappingProxyType({
 })
 
 
+def _freeze_value(obj: Any) -> Any:
+    """Recursively freeze parsed JSON structures into read-only mappings/tuples."""
+    if isinstance(obj, Mapping):
+        return MappingProxyType({str(k): _freeze_value(v) for k, v in obj.items()})
+    if isinstance(obj, list):
+        return tuple(_freeze_value(v) for v in obj)
+    return obj
+
+
+@lru_cache(maxsize=64)
+def _compile_pattern(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern)
+
+
+@lru_cache(maxsize=64)
 def _hms(text: str) -> int:
-    """``"09:30"`` → 34200;``"24:00"`` → 86400(仅收盘时间可等于日终)。"""
+    """Parse ``'HH:MM'`` into seconds from midnight (``'24:00'`` -> ``DAY_S``)."""
     parts = str(text).split(":")
     if len(parts) != 2:
         raise ValueError(f"时间必须为 HH:MM,收到 {text!r}")
-    total = int(parts[0]) * 3600 + int(parts[1]) * 60
+    total = int(parts[0]) * SECONDS_PER_HOUR + int(parts[1]) * SECONDS_PER_MINUTE
     if not 0 <= total <= DAY_S:
         raise ValueError(f"时间越界: {text!r}")
     return total
 
 
 # ---------------------------------------------------------------------------
-# 节假日:交易所规则推导(不写任何具体日期)
+# Algorithmic Exchange Holiday Derivation (Zero Hardcoded Dates)
 # ---------------------------------------------------------------------------
 
 
 def _observed(d: date, *, saturday_skips: bool = False) -> date | None:
-    """观察日平移:周六 → 周五(或按交易所规则不补),周日 → 周一。"""
-    if d.weekday() == 5:
+    """Observed holiday shift: Saturday -> Friday (or skipped), Sunday -> Monday."""
+    if d.weekday() == _WEEKEND_START_WEEKDAY:
         return None if saturday_skips else d - timedelta(days=1)
-    if d.weekday() == 6:
+    if d.weekday() == _WEEKEND_START_WEEKDAY + 1:
         return d + timedelta(days=1)
     return d
 
 
 def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
-    """某年某月的第 n 个星期 weekday(0=周一)。"""
+    """Return the ``n``-th ``weekday`` (0=Monday) of ``(year, month)``."""
     first = date(year, month, 1)
     return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
 
 
 def _last_weekday(year: int, month: int, weekday: int) -> date:
-    """某年某月最后一个星期 weekday。"""
+    """Return the last ``weekday`` (0=Monday) of ``(year, month)``."""
     nxt = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
     last = nxt - timedelta(days=1)
     return last - timedelta(days=(last.weekday() - weekday) % 7)
 
 
 def _easter(year: int) -> date:
-    """复活节(匿名格里高利算法,Meeus/Jones/Butcher):Good Friday = 减 2 天。"""
+    """Gregorian Easter Sunday (Meeus/Jones/Butcher); Good Friday = Easter - 2 days."""
     a, b, c = year % 19, year // 100, year % 100
     d, e = b // 4, b % 4
     f = (b + 8) // 25
@@ -124,15 +142,7 @@ def _easter(year: int) -> date:
 
 @lru_cache(maxsize=8)
 def us_equity_dates(year: int) -> tuple[frozenset[date], frozenset[date]]:
-    """美股现货(NYSE/Nasdaq)第 ``year`` 年的 (全天休市, 半日市)。
-
-    规则(与交易所公开日历同构,但**不出现日期字面量**):
-    元旦(周六不补/周日顺延周一)、MLK(1 月第 3 个周一)、总统日(2 月第 3 个周一)、
-    耶稣受难日(复活节前 2 天)、阵亡将士(5 月最后一个周一)、六月节(6/19 观察日)、
-    独立日(7/4 观察日)、劳动节(9 月第 1 个周一)、感恩节(11 月第 4 个周四)、
-    圣诞(12/25 观察日)。
-    半日市(13:00 ET):感恩节次日、12/24(周一至周四)、7/3(当 7/4 落在工作日)。
-    """
+    """Derive NYSE/Nasdaq ``(full_closed_dates, early_close_dates)`` for ``year``."""
     closed: set[date] = set()
     for d in (
         _observed(date(year, 1, 1), saturday_skips=True),
@@ -146,12 +156,12 @@ def us_equity_dates(year: int) -> tuple[frozenset[date], frozenset[date]]:
         _nth_weekday(year, 11, 3, 4),
         _observed(date(year, 12, 25)),
     ):
-        if d is not None and d.year == year:      # 跨年观察日只记在本年
+        if d is not None and d.year == year:
             closed.add(d)
     early: set[date] = {_nth_weekday(year, 11, 3, 4) + timedelta(days=1)}
-    if date(year, 12, 24).weekday() <= 3:         # 周一…周四
+    if date(year, 12, 24).weekday() <= 3:
         early.add(date(year, 12, 24))
-    if date(year, 7, 4).weekday() <= 4:           # 7/4 是工作日 ⇒ 7/3 提前收
+    if date(year, 7, 4).weekday() <= 4:
         early.add(date(year, 7, 3))
     return frozenset(closed), frozenset(early)
 
@@ -163,73 +173,98 @@ def _rule_dates(rules: str, year: int) -> tuple[frozenset[date], frozenset[date]
     return frozenset(), frozenset()
 
 
-def _load_assignments(path: str | Path | None = None) -> Mapping[str, str]:
-    """自动推断的标的→日历表(``data/calendars/assignments.json``)。
+# ---------------------------------------------------------------------------
+# Frozen mtime-Cached Runtime Data & Configuration Loaders
+# ---------------------------------------------------------------------------
 
-    由 ``scripts/learn_sessions.py`` 用每个合约**自己的成交分布**测量生成:
-    交易所不提供"这只属于美股/COMEX/港交所"的字段,人工逐条登记不可持续,
-    所以按"窗口内成交额占比 - 窗口占工作日比例"(share - coverage) 自动选日历。
-    本文件是运行数据,可随时重算;优先级低于运维显式覆盖与命名族规则。
-    """
+
+def _require_mapping(obj: Any, message: str) -> Mapping[str, Any]:
+    if not isinstance(obj, Mapping):
+        raise ValueError(message)  # noqa: TRY004 - JSON schema validation contract raises ValueError
+    return obj
+
+
+def _load_assignments(path: str | Path | None = None) -> Mapping[str, str]:
+    """Load learned symbol-to-calendar map (mtime-cached, frozen)."""
     global _ASSIGN_CACHE
     p = Path(path) if path is not None else ASSIGNMENTS_PATH
     if not p.exists():
-        return {}
+        return MappingProxyType({})
     stat = p.stat()
     key = (str(p), stat.st_mtime_ns, stat.st_size)
     if _ASSIGN_CACHE[0] == key and _ASSIGN_CACHE[1] is not None:
         return _ASSIGN_CACHE[1]
     data = json.loads(p.read_text(encoding="utf-8"))
-    items = data.get("assignments") if isinstance(data, Mapping) else None
-    if not isinstance(items, Mapping):
-        raise ValueError("assignments.json: assignments 必须是 {symbol: calendar}")
-    _ASSIGN_CACHE = (key, dict(items))
-    return _ASSIGN_CACHE[1]
+    raw_items = data.get("assignments") if isinstance(data, Mapping) else None
+    items = _require_mapping(raw_items, "assignments.json: assignments 必须是 {symbol: calendar}")
+    frozen: Mapping[str, str] = MappingProxyType({str(k): str(v) for k, v in items.items()})
+    _ASSIGN_CACHE = (key, frozen)
+    return frozen
 
 
 def load_overrides(path: str | Path | None = None) -> Mapping[str, Any]:
-    """运维覆盖文件(可缺省):``data/calendars/overrides.json``。
-
-    结构:``{"mode": "24x7" | "calendar", "assignments": {symbol: calendar},
-    "closed": {calendar: [YYYY-MM-DD]},
-    "early_closes": {calendar: {YYYY-MM-DD: "HH:MM"}}}``。
-    ``mode="24x7"`` 时所有非加密标的跳过执行闸门(等同 crypto 日历,
-    包括零成交/一字棒与静默窗口检查),用于运维显式开启 RWA 全天候交易。
-    它属于**运行数据**,不写进仓库配置,新上架合约/临时休市不用改代码。
-    """
+    """Load operational calendar overrides (mtime-cached, frozen)."""
     global _OVER_CACHE
     p = Path(path) if path is not None else OVERRIDES_PATH
     if not p.exists():
-        return {}
+        return MappingProxyType({})
     stat = p.stat()
     key = (str(p), stat.st_mtime_ns, stat.st_size)
     if _OVER_CACHE[0] == key and _OVER_CACHE[1] is not None:
         return _OVER_CACHE[1]
-    data = json.loads(p.read_text(encoding="utf-8"))
-    if not isinstance(data, Mapping):
-        raise ValueError("overrides.json: 顶层必须是对象")
-    if not isinstance(data.get("assignments") or {}, Mapping):
-        raise ValueError("overrides.json: assignments 必须是 {symbol: calendar}")
-    for cal_name, days in (data.get("closed") or {}).items():
+    data = _require_mapping(json.loads(p.read_text(encoding="utf-8")), "overrides.json: 顶层必须是对象")
+    _require_mapping(data.get("assignments") or {}, "overrides.json: assignments 必须是 {symbol: calendar}")
+    for days in (data.get("closed") or {}).values():
         for day in days:
-            date.fromisoformat(str(day))                # 非法日期在加载时就失败
-    for cal_name, table in (data.get("early_closes") or {}).items():
-        if not isinstance(table, Mapping):
-            raise ValueError(f"overrides.json: early_closes[{cal_name}] 必须是 {date: HH:MM}")
+            date.fromisoformat(str(day))
+    for cal_name, raw_table in (data.get("early_closes") or {}).items():
+        table = _require_mapping(raw_table, f"overrides.json: early_closes[{cal_name}] 必须是 {{date: HH:MM}}")
         for day, hhmm in table.items():
             date.fromisoformat(str(day))
-            _hms(hhmm)
-    _OVER_CACHE = (key, data)
-    return data
+            _hms(str(hhmm))
+    frozen: Mapping[str, Any] = _freeze_value(data)
+    _OVER_CACHE = (key, frozen)
+    return frozen
 
 
-_load_overrides = load_overrides  # Backward-compatible private alias
-
-
-
-# ---------------------------------------------------------------------------
-# 配置(只有结构:窗口/时区/假日规则族;没有日期与 ticker)
-# ---------------------------------------------------------------------------
+def _validate_calendar_entry(name: str, raw_cal: Any) -> None:
+    cal = _require_mapping(raw_cal, f"sessions.json: 日历 {name!r} 不是对象")
+    forms = (
+        bool(cal.get("always_open")),
+        bool(cal.get("legacy_weekend")),
+        bool(cal.get("weekday_only")),
+        cal.get("daily_session") is not None,
+        cal.get("windows") is not None,
+    )
+    if sum(forms) != 1:
+        raise ValueError(
+            f"sessions.json: 日历 {name!r} 必须且只能选择一种时段形式"
+            "(always_open / legacy_weekend / weekday_only / daily_session / windows)"
+        )
+    if cal.get("always_open") or cal.get("legacy_weekend"):
+        return
+    tz = str(cal.get("tz") or "")
+    if not tz:
+        raise ValueError(f"sessions.json: 日历 {name!r} 缺少 tz")
+    try:
+        ZoneInfo(tz)
+    except Exception as exc:
+        raise ValueError(f"sessions.json: 日历 {name!r} 的 tz={tz!r} 不可用: {exc}") from exc
+    rules = str(cal.get("holiday_rules") or "none")
+    if rules not in ("none", US_EQUITY_RULES):
+        raise ValueError(f"sessions.json: 日历 {name!r} holiday_rules={rules!r} 不受支持")
+    ds = cal.get("daily_session")
+    if ds is not None:
+        if not ds.get("start_weekdays"):
+            raise ValueError(f"sessions.json: 日历 {name!r} daily_session 缺少 start_weekdays")
+        _hms(str(ds["open"]))
+        _hms(str(ds["close"]))
+    for w in cal.get("windows") or ():
+        if not w.get("weekdays"):
+            raise ValueError(f"sessions.json: 日历 {name!r} window 缺少 weekdays")
+        _hms(str(w["open"]))
+        _hms(str(w["close"]))
+    _hms(str(cal.get("early_close_time") or _DEFAULT_EARLY_CLOSE))
 
 
 def _validate(cfg: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -237,41 +272,7 @@ def _validate(cfg: Mapping[str, Any]) -> Mapping[str, Any]:
     if not isinstance(cals, Mapping) or not cals:
         raise ValueError("sessions.json: calendars 缺失或为空")
     for name, cal in cals.items():
-        if not isinstance(cal, Mapping):
-            raise ValueError(f"sessions.json: 日历 {name!r} 不是对象")
-        forms = [bool(cal.get("always_open")), bool(cal.get("legacy_weekend")),
-                 bool(cal.get("weekday_only")),
-                 cal.get("daily_session") is not None,
-                 cal.get("windows") is not None]
-        if sum(1 for x in forms if x) != 1:
-            raise ValueError(
-                f"sessions.json: 日历 {name!r} 必须且只能选择一种时段形式"
-                "(always_open / legacy_weekend / weekday_only / daily_session / windows)")
-        if cal.get("always_open") or cal.get("legacy_weekend"):
-            continue
-        tz = str(cal.get("tz") or "")
-        if not tz:
-            raise ValueError(f"sessions.json: 日历 {name!r} 缺少 tz")
-        try:
-            ZoneInfo(tz)                                # 未知时区立即失败(fail-closed)
-        except Exception as exc:                        # ZoneInfoNotFoundError 等
-            raise ValueError(
-                f"sessions.json: 日历 {name!r} 的 tz={tz!r} 不可用: {exc}") from exc
-        rules = str(cal.get("holiday_rules") or "none")
-        if rules not in ("none", US_EQUITY_RULES):
-            raise ValueError(f"sessions.json: 日历 {name!r} holiday_rules={rules!r} 不受支持")
-        ds = cal.get("daily_session")
-        if ds is not None:
-            if not ds.get("start_weekdays"):
-                raise ValueError(f"sessions.json: 日历 {name!r} daily_session 缺少 start_weekdays")
-            _hms(ds["open"])
-            _hms(ds["close"])
-        for w in cal.get("windows") or ():
-            if not w.get("weekdays"):
-                raise ValueError(f"sessions.json: 日历 {name!r} window 缺少 weekdays")
-            _hms(w["open"])
-            _hms(w["close"])
-        _hms(cal.get("early_close_time") or "13:00")
+        _validate_calendar_entry(str(name), cal)
     default = cfg.get("rwa_default_calendar")
     if default is not None and default not in cals:
         raise ValueError(f"sessions.json: rwa_default_calendar={default!r} 未在 calendars 中定义")
@@ -279,12 +280,12 @@ def _validate(cfg: Mapping[str, Any]) -> Mapping[str, Any]:
         cal_name = rule.get("calendar")
         if cal_name not in cals:
             raise ValueError(f"sessions.json: pattern 指向未定义日历 {cal_name!r}")
-        re.compile(str(rule.get("pattern") or ""))
+        _compile_pattern(str(rule.get("pattern") or ""))
     return cfg
 
 
 def load_config(path: str | Path | None = None) -> Mapping[str, Any]:
-    """读取并校验日历形状配置(按 mtime 缓存);文件缺失 → 旧周末口径兜底。"""
+    """Load and validate structural calendar config (mtime-cached, frozen)."""
     global _CONFIG_CACHE
     p = Path(path) if path is not None else CONFIG_PATH
     if not p.exists():
@@ -293,22 +294,31 @@ def load_config(path: str | Path | None = None) -> Mapping[str, Any]:
     key = (str(p), stat.st_mtime_ns, stat.st_size)
     if _CONFIG_CACHE[0] == key and _CONFIG_CACHE[1] is not None:
         return _CONFIG_CACHE[1]
-    cfg = _validate(json.loads(p.read_text(encoding="utf-8")))
-    _CONFIG_CACHE = (key, cfg)
-    return cfg
+    raw = _validate(json.loads(p.read_text(encoding="utf-8")))
+    frozen: Mapping[str, Any] = _freeze_value(raw)
+    _CONFIG_CACHE = (key, frozen)
+    return frozen
+
+
+# ---------------------------------------------------------------------------
+# Calendar Resolution & Session Membership
+# ---------------------------------------------------------------------------
 
 
 def root_symbol(symbol: str | None) -> str | None:
-    """``SYM@4h`` → ``SYM``(去掉执行周期后缀;无后缀原样返回)。"""
+    """Strip timeframe suffix (``'SYM@4h'`` -> ``'SYM'``)."""
     if not symbol:
         return None
     return str(symbol).split("@", 1)[0]
 
 
-def resolve_calendar(symbol: str | None, cfg: Mapping[str, Any],
-                     overrides: Mapping[str, Any],
-                     assignments: Mapping[str, str] | None = None) -> tuple[str, str]:
-    """(日历名, 来源)。来源 ∈ override / pattern / learned / default。"""
+def resolve_calendar(
+    symbol: str | None,
+    cfg: Mapping[str, Any],
+    overrides: Mapping[str, Any],
+    assignments: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Resolve ``(calendar_name, source)`` where source in ``override | pattern | learned | default``."""
     cals = cfg.get("calendars") or {}
     root = root_symbol(symbol)
     if root:
@@ -317,107 +327,123 @@ def resolve_calendar(symbol: str | None, cfg: Mapping[str, Any],
             return str(named), "override"
         for rule in cfg.get("patterns") or ():
             pattern, cal = rule.get("pattern"), rule.get("calendar")
-            if pattern and cal in cals and re.fullmatch(str(pattern), root):
+            if pattern and cal in cals and _compile_pattern(str(pattern)).fullmatch(root):
                 return str(cal), "pattern"
-        learned = ((assignments if assignments is not None
-                   else _load_assignments())
-                   if bool(cfg.get("learned_assignments")) else {})
-        if root and learned.get(root) in cals:
+        learned = (
+            (assignments if assignments is not None else _load_assignments())
+            if bool(cfg.get("learned_assignments"))
+            else {}
+        )
+        if learned.get(root) in cals:
             return str(learned[root]), "learned"
     fallback = cfg.get("rwa_default_calendar") or DEFAULT_RWA
     return (str(fallback), "default") if fallback in cals else (LEGACY, "default")
 
 
-_resolve = resolve_calendar  # Backward-compatible private alias
-
-
-def calendar_for(symbol: str | None,
-                 cfg: Mapping[str, Any] | None = None, *,
-                 overrides: Mapping[str, Any] | None = None,
-                 assignments: Mapping[str, str] | None = None) -> str:
+def calendar_for(
+    symbol: str | None,
+    cfg: Mapping[str, Any] | None = None,
+    *,
+    overrides: Mapping[str, Any] | None = None,
+    assignments: Mapping[str, str] | None = None,
+) -> str:
     c = cfg or load_config()
-    return resolve_calendar(
-        symbol,
-        c,
-        overrides if overrides is not None else load_overrides(),
-        assignments,
-    )[0]
+    ov = overrides if overrides is not None else load_overrides()
+    return resolve_calendar(symbol, c, ov, assignments)[0]
 
 
-def _calendar_dates(cal_name: str, cal: Mapping[str, Any], year: int,
-                    overrides: Mapping[str, Any]) -> tuple[set[date], dict[str, str]]:
-    """该日历第 year 年的 (全天休市, {日期: 收盘时间}) = 规则推导 ∪ 运维覆盖。"""
-    closed, early = _rule_dates(str(cal.get("holiday_rules") or "none"), year)
-    early_time = str(cal.get("early_close_time") or "13:00")
-    early_map = {d.isoformat(): early_time for d in early if d.year == year}
-    for day in ((overrides.get("closed") or {}).get(cal_name) or ()):
-        closed = closed | {date.fromisoformat(str(day))}
+def _calendar_dates(
+    cal_name: str,
+    cal: Mapping[str, Any],
+    year: int,
+    overrides: Mapping[str, Any],
+) -> tuple[set[date], dict[str, str]]:
+    """Combine rule-derived holidays/early closes with operational overrides for ``year``."""
+    closed_base, early_base = _rule_dates(str(cal.get("holiday_rules") or "none"), year)
+    early_time = str(cal.get("early_close_time") or _DEFAULT_EARLY_CLOSE)
+    closed = set(closed_base)
+    early_map = {d.isoformat(): early_time for d in early_base if d.year == year}
+    for day in (overrides.get("closed") or {}).get(cal_name) or ():
+        closed.add(date.fromisoformat(str(day)))
     for day, hhmm in ((overrides.get("early_closes") or {}).get(cal_name) or {}).items():
         early_map[str(day)] = str(hhmm)
-    return set(closed), early_map
+    return closed, early_map
 
 
 def _legacy_closed(dt_utc: datetime) -> bool:
-    """改动前的周末口径:周五 21:00 UTC 后 ~ 周日 22:00 UTC 前(逐位保持)。"""
-    wd = dt_utc.weekday()                              # 0=周一 … 5=周六
-    return wd == 5 or (wd == 4 and dt_utc.hour >= 21) or (wd == 6 and dt_utc.hour < 22)
+    wd = dt_utc.weekday()
+    return (
+        wd == _WEEKEND_START_WEEKDAY
+        or (wd == _WEEKEND_START_WEEKDAY - 1 and dt_utc.hour >= _LEGACY_FRI_CLOSE_HOUR_UTC)
+        or (wd == _WEEKEND_START_WEEKDAY + 1 and dt_utc.hour < _LEGACY_SUN_OPEN_HOUR_UTC)
+    )
 
 
-
-def _in_intraday(cal: Mapping[str, Any], local: datetime, closed: set[date],
-                 early: Mapping[str, str]) -> bool:
-    """日内窗口(现货):每个工作日若干 [open, close) 段,支持半日市与午休。"""
+def _in_intraday(
+    cal: Mapping[str, Any],
+    local: datetime,
+    closed: set[date],
+    early: Mapping[str, str],
+) -> bool:
     day = local.date()
     if day in closed:
         return False
-    sec = local.hour * 3600 + local.minute * 60 + local.second
+    day_iso = day.isoformat()
+    early_close_s = _hms(early[day_iso]) if day_iso in early else None
+    sec = local.hour * SECONDS_PER_HOUR + local.minute * SECONDS_PER_MINUTE + local.second
     week = local.isoweekday()
     for w in cal.get("windows") or ():
         if week not in {int(x) for x in w["weekdays"]}:
             continue
-        open_s = _hms(w["open"])
-        close_s = _hms(w["close"])
-        if day.isoformat() in early:
-            close_s = min(close_s, _hms(early[day.isoformat()]))   # 半日市只提前
+        open_s = _hms(str(w["open"]))
+        close_s = _hms(str(w["close"]))
+        if early_close_s is not None:
+            close_s = min(close_s, early_close_s)
         if open_s <= sec < close_s:
             return True
     return False
 
 
-def _in_daily(cal: Mapping[str, Any], local: datetime, closed: set[date],
-              early: Mapping[str, str]) -> bool:
-    """跨午夜会话(期货/外汇):工作日 open 起、次日 close 止,天然含每日维护休市。"""
+def _in_daily(
+    cal: Mapping[str, Any],
+    local: datetime,
+    closed: set[date],
+    early: Mapping[str, str],
+) -> bool:
+    """Overnight continuous futures/FX session check."""
     ds = cal["daily_session"]
     starts = {int(x) for x in ds["start_weekdays"]}
-    open_s = _hms(ds["open"])
+    open_s = _hms(str(ds["open"]))
     naive = local.replace(tzinfo=None)
-    for back in (0, 1):                                  # 会话最长 24h:只看今天/昨天起
+    for back in (0, 1):
         start_day = local.date() - timedelta(days=back)
-        if start_day.isoweekday() not in starts:
-            continue
-        if start_day in closed:                          # 节日当天不重开
+        if start_day.isoweekday() not in starts or start_day in closed:
             continue
         end_day = start_day + timedelta(days=1)
-        if end_day in closed:                            # 节日当天无收盘:整段关闭
+        if end_day in closed:
             continue
-        close_s = _hms(early.get(end_day.isoformat(), ds["close"]))
-        start_dt = datetime.combine(
-            start_day, _time(open_s // 3600, (open_s % 3600) // 60))
-        end_dt = (datetime.combine(end_day + timedelta(days=1), _time(0, 0))
-                  if close_s >= DAY_S else
-                  datetime.combine(end_day, _time(close_s // 3600,
-                                                  (close_s % 3600) // 60)))
+        close_s = _hms(str(early.get(end_day.isoformat(), ds["close"])))
+        start_dt = datetime.combine(start_day, _time(open_s // SECONDS_PER_HOUR, (open_s % SECONDS_PER_HOUR) // 60))
+        end_dt = (
+            datetime.combine(end_day + timedelta(days=1), _time(0, 0))
+            if close_s >= DAY_S
+            else datetime.combine(end_day, _time(close_s // SECONDS_PER_HOUR, (close_s % SECONDS_PER_HOUR) // 60))
+        )
         if start_dt <= naive < end_dt:
             return True
     return False
 
 
-def in_session(calendar: str, ts_ms: int,
-               cfg: Mapping[str, Any] | None = None, *,
-               overrides: Mapping[str, Any] | None = None) -> bool:
-    """给定日历名与毫秒时间戳,是否处于可新开仓的时段(未知日历 → 旧周末口径)。"""
+def in_session(
+    calendar: str,
+    ts_ms: int,
+    cfg: Mapping[str, Any] | None = None,
+    *,
+    overrides: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True if ``ts_ms`` falls inside an open trading window for ``calendar``."""
     c = cfg or load_config()
-    ov = overrides if overrides is not None else _load_overrides()
+    ov = overrides if overrides is not None else load_overrides()
     cals = c.get("calendars") or {}
     cal = cals.get(calendar)
     known = cal is not None
@@ -426,29 +452,33 @@ def in_session(calendar: str, ts_ms: int,
     if cal.get("always_open"):
         return True
     if cal.get("legacy_weekend"):
-        dt_utc = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=timezone.utc)
+        dt_utc = datetime.fromtimestamp(int(ts_ms) / float(MS_PER_SECOND), tz=UTC)
         return not _legacy_closed(dt_utc)
-    local = datetime.fromtimestamp(int(ts_ms) / 1000.0, ZoneInfo(str(cal["tz"])))
+
+    local = datetime.fromtimestamp(int(ts_ms) / float(MS_PER_SECOND), ZoneInfo(str(cal["tz"])))
     cal_key = calendar if known else LEGACY
     closed, early = _calendar_dates(cal_key, cal, local.year, ov)
     if cal.get("daily_session") is not None:
-        # 跨年除夕夜(12/31 晚 -> 1/1 收盘)与元旦凌晨(1/1 凌晨 -> 12/31 开盘)需联合相邻年份假日表
         if local.month == 12 and local.day == 31:
-            c_next, e_next = _calendar_dates(cal_key, cal, local.year + 1, ov)
-            closed = closed | c_next
-            early = {**early, **e_next}
+            c_adj, e_adj = _calendar_dates(cal_key, cal, local.year + 1, ov)
+            closed |= c_adj
+            early = {**early, **e_adj}
         elif local.month == 1 and local.day == 1:
-            c_prev, e_prev = _calendar_dates(cal_key, cal, local.year - 1, ov)
-            closed = closed | c_prev
-            early = {**e_prev, **early}
+            c_adj, e_adj = _calendar_dates(cal_key, cal, local.year - 1, ov)
+            closed |= c_adj
+            early = {**e_adj, **early}
         return _in_daily(cal, local, closed, early)
     if cal.get("weekday_only"):
-        return local.isoweekday() <= 5 and local.date() not in closed
+        return local.isoweekday() <= _WEEKEND_START_WEEKDAY and local.date() not in closed
     return _in_intraday(cal, local, closed, early)
 
 
+# ---------------------------------------------------------------------------
+# Quiet-Window Activity Collapse Gate & Entry Guard
+# ---------------------------------------------------------------------------
+
+
 def _activity(bar: Sequence[float], metric: str) -> float:
-    """单根 bar 的活动量(range 优先;range 为 0 时退回成交量,避免一字棒误伤)。"""
     rng = max(0.0, float(bar[2]) - float(bar[3]))
     if metric == "volume":
         return max(0.0, float(bar[5]))
@@ -456,63 +486,58 @@ def _activity(bar: Sequence[float], metric: str) -> float:
 
 
 def _bucket(ts_ms: int) -> tuple[int, int]:
-    """(是否周末, UTC 小时)。
-
-    只用 UTC 是为了可复现、不引入任何本地日历假设;周末与工作日分开取基线,
-    这样"一个假日本身活动塌陷"能被识别,而周末的正常低活跃不会被误判。
-    以小时(而非星期×小时)为桶,是为了让 250 根 2H/4H 历史也能有足够样本。
-    """
-    dt = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=timezone.utc)
-    return (1 if dt.weekday() >= 5 else 0, dt.hour)
+    """Return ``(is_weekend, utc_hour)`` in O(1) integer arithmetic."""
+    total_hours = int(ts_ms) // MS_PER_HOUR
+    hour = total_hours % _HOURS_PER_DAY
+    weekday = (total_hours // _HOURS_PER_DAY + _EPOCH_WEEKDAY_OFFSET) % 7
+    return (1 if weekday >= _WEEKEND_START_WEEKDAY else 0, hour)
 
 
-def _quiet_block(bar: Sequence[float],
-                 history: Sequence[Sequence[float]] | None,
-                 cfg: Mapping[str, Any]) -> str | None:
-    """静默窗口:确认棒活动 < 同(星期×小时)近期中位数的 floor_frac ⇒ 死水。
-
-    不依赖日期与标的:未登记假日、半日市、CME 每日维护、临时停盘都会在这里
-    表现为"同一时段的活动突然塌掉"。样本不足或中位数为 0 时不判定(不猜)。
-    """
+def _quiet_block(
+    bar: Sequence[float],
+    history: Sequence[Sequence[float]] | None,
+    cfg: Mapping[str, Any],
+) -> str | None:
     qw = cfg.get("quiet_window") or {}
-    if not bool(qw.get("enabled", True)) or not history or len(bar) < 6:
+    if not bool(qw.get("enabled", True)) or not history or len(bar) < _MIN_BAR_FIELDS:
         return None
     metric = str(qw.get("metric") or "range")
     cur_ts, cur = int(bar[0]), _activity(bar, metric)
     key = _bucket(cur_ts)
-    samples = [_activity(b, metric) for b in history
-               if len(b) >= 6 and int(b[0]) < cur_ts and _bucket(int(b[0])) == key]
-    if len(samples) < int(qw.get("min_samples") or 5):
+    samples = [
+        _activity(b, metric)
+        for b in history
+        if len(b) >= _MIN_BAR_FIELDS and int(b[0]) < cur_ts and _bucket(int(b[0])) == key
+    ]
+    if len(samples) < int(qw.get("min_samples") or _DEFAULT_QUIET_MIN_SAMPLES):
         return None
     med = statistics.median(samples)
     if med <= 0.0:
         return None
-    return INACTIVE if cur < float(qw.get("floor_frac") or 0.35) * med else None
+    floor_frac = float(qw.get("floor_frac") or _DEFAULT_QUIET_FLOOR_FRAC)
+    return INACTIVE if cur < floor_frac * med else None
 
 
-def block_reason(is_rwa: bool, symbol: str | None, ts_ms: int,
-                 bar: Sequence[float] | None = None, *,
-                 history: Sequence[Sequence[float]] | None = None,
-                 cfg: Mapping[str, Any] | None = None,
-                 overrides: Mapping[str, Any] | None = None,
-                 assignments: Mapping[str, str] | None = None) -> str | None:
-    """执行闸门:返回 ``RWA_MARKET_CLOSED`` / ``RWA_INACTIVE_SESSION`` / ``None``。
-
-    判定顺序:① 确认棒零成交/一字静止 ⇒ ``INACTIVE``;② 不在该标的日历时段
-    (含假日/半日市/每日维护)⇒ ``CLOSED``;③ 日历可交易但同(星期×小时)的近期
-    活动塌到中位数的 ``floor_frac`` 以下 ⇒ ``INACTIVE``(静默窗口)。
-    ``history`` 必须是**决策时刻之前**的该标的 bar(调用方保证因果性)。
-    原生加密(is_rwa=False)恒放行 — 既有仓位的交易所保护单不受本函数影响。
-    """
+def block_reason(
+    is_rwa: bool,
+    symbol: str | None,
+    ts_ms: int,
+    bar: Sequence[float] | None = None,
+    *,
+    history: Sequence[Sequence[float]] | None = None,
+    cfg: Mapping[str, Any] | None = None,
+    overrides: Mapping[str, Any] | None = None,
+    assignments: Mapping[str, str] | None = None,
+) -> str | None:
+    """Entry gate returning ``RWA_MARKET_CLOSED`` | ``RWA_INACTIVE_SESSION`` | ``None``."""
     if not is_rwa:
         return None
     c = cfg or load_config()
     ov = overrides if overrides is not None else load_overrides()
     if str(ov.get("mode") or "").lower() == "24x7":
         return None
-    if bar is not None and len(bar) >= 6:
-        if float(bar[5]) <= 0.0 or float(bar[2]) <= float(bar[3]):
-            return INACTIVE
+    if bar is not None and len(bar) >= _MIN_BAR_FIELDS and (float(bar[5]) <= 0.0 or float(bar[2]) <= float(bar[3])):
+        return INACTIVE
     cal, source = resolve_calendar(symbol, c, ov, assignments)
     if (
         (bool(ov.get("require_verified_rwa")) or bool(c.get("require_verified_rwa")))
@@ -523,28 +548,115 @@ def block_reason(is_rwa: bool, symbol: str | None, ts_ms: int,
     if not in_session(cal, int(ts_ms), c, overrides=ov):
         return CLOSED
     if bar is not None:
-        quiet = _quiet_block(bar, history, c)
-        if quiet is not None:
-            return quiet
+        return _quiet_block(bar, history, c)
     return None
 
 
-def describe(symbol: str | None, ts_ms: int | None = None, *,
-             is_rwa: bool | None = None,
-             cfg: Mapping[str, Any] | None = None,
-             overrides: Mapping[str, Any] | None = None,
-             assignments: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """运维诊断:标的解析到的日历、来源、当前是否在时段内(不改变任何判定)。"""
-    ts = int(ts_ms if ts_ms is not None else _time_mod.time() * 1000)
+def describe(
+    symbol: str | None,
+    ts_ms: int | None = None,
+    *,
+    is_rwa: bool | None = None,
+    cfg: Mapping[str, Any] | None = None,
+    overrides: Mapping[str, Any] | None = None,
+    assignments: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Diagnostic summary of a symbol's resolved calendar, source, and live session status."""
+    ts = int(ts_ms if ts_ms is not None else _time_mod.time() * MS_PER_SECOND)
     if is_rwa is False:
-        return {"symbol": root_symbol(symbol), "calendar": "crypto",
-                "source": "crypto", "in_session": True, "ts": ts}
+        return {
+            "symbol": root_symbol(symbol),
+            "calendar": "crypto",
+            "source": "crypto",
+            "in_session": True,
+            "ts": ts,
+        }
     c = cfg or load_config()
     ov = overrides if overrides is not None else load_overrides()
     if str(ov.get("mode") or "").lower() == "24x7":
-        return {"symbol": root_symbol(symbol), "calendar": "crypto",
-                "source": "override-24x7", "in_session": True, "ts": ts}
+        return {
+            "symbol": root_symbol(symbol),
+            "calendar": "crypto",
+            "source": "override-24x7",
+            "in_session": True,
+            "ts": ts,
+        }
     cal, source = resolve_calendar(symbol, c, ov, assignments)
-    return {"symbol": root_symbol(symbol), "calendar": cal, "source": source,
-            "in_session": in_session(cal, ts, c, overrides=ov), "ts": ts}
+    return {
+        "symbol": root_symbol(symbol),
+        "calendar": cal,
+        "source": source,
+        "in_session": in_session(cal, ts, c, overrides=ov),
+        "ts": ts,
+    }
 
+
+def cohesion_group(
+    symbol: str,
+    *,
+    is_rwa: bool,
+    cfg: Mapping[str, Any] | None = None,
+    overrides: Mapping[str, Any] | None = None,
+) -> str:
+    """Return homogeneous cross-asset factor group (``crypto`` or ``rwa:<calendar>``)."""
+    if not is_rwa:
+        return "crypto"
+    c = cfg or load_config()
+    ov = overrides if overrides is not None else load_overrides()
+    cal_name, _src = resolve_calendar(symbol, c, ov)
+    return f"rwa:{cal_name}"
+
+
+def is_discrete_session_rwa(
+    symbol: str,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+    overrides: Mapping[str, Any] | None = None,
+) -> bool:
+    """True when an RWA market trades only in discrete spot windows (overnight closure gaps)."""
+    c = cfg or load_config()
+    ov = overrides if overrides is not None else load_overrides()
+    cal_name, _src = resolve_calendar(symbol, c, ov)
+    cal = (c.get("calendars") or {}).get(cal_name) or {}
+    return bool(cal.get("windows"))
+
+
+def macro_factor(
+    symbol: str,
+    *,
+    is_rwa: bool,
+    cfg: Mapping[str, Any] | None = None,
+    overrides: Mapping[str, Any] | None = None,
+) -> str:
+    """Return calendar-driven economic risk factor: ``crypto``, ``rwa_equity``, or ``rwa_macro``."""
+    if not is_rwa:
+        return "crypto"
+    if is_discrete_session_rwa(symbol, cfg=cfg, overrides=overrides):
+        return "rwa_equity"
+    return "rwa_macro"
+
+
+__all__ = [
+    "ASSIGNMENTS_PATH",
+    "CLOSED",
+    "CONFIG_PATH",
+    "DAY_S",
+    "DEFAULT_RWA",
+    "INACTIVE",
+    "LEGACY",
+    "OVERRIDES_PATH",
+    "ROOT",
+    "US_EQUITY_RULES",
+    "block_reason",
+    "calendar_for",
+    "cohesion_group",
+    "describe",
+    "in_session",
+    "is_discrete_session_rwa",
+    "load_config",
+    "load_overrides",
+    "macro_factor",
+    "resolve_calendar",
+    "root_symbol",
+    "us_equity_dates",
+]

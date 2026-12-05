@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-import proxy_watch as pw                                              # noqa: E402
+import proxy_watch as pw
 
 
 def test_proxy_endpoint_prefers_explicit_env():

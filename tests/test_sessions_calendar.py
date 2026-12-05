@@ -7,9 +7,9 @@
 
 from __future__ import annotations
 
-import re
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+import re
 
 import pytest
 
@@ -43,7 +43,7 @@ OVR = {
 
 
 def _ts(y: int, m: int, d: int, hh: int, mm: int = 0) -> int:
-    return int(datetime(y, m, d, hh, mm, tzinfo=timezone.utc).timestamp() * 1000)
+    return int(datetime(y, m, d, hh, mm, tzinfo=UTC).timestamp() * 1000)
 
 
 def _open(sym: str, ts: int) -> bool:

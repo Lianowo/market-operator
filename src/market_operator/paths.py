@@ -1,43 +1,37 @@
-"""运行期目录的唯一事实源(跨平台,零硬编码盘符/家目录假设)。
+"""Single source of truth for cross-platform runtime directory layouts.
 
-背景
-----
-2026-10 之前的运维产物分散在仓库根的 `data/` `logs/` `runtime/` `reports/`,
-换机器时只能"整个文件夹拷走",而代码/配置/产物又混在一起。本模块把**运行期
-目录**抽成一层:
+Supports two explicit deployment layouts:
+- ``legacy`` (default): runtime directories live under repository root
+  (``data/``, ``logs/``, ``runtime/``, ``reports/``).
+- ``portable``: runtime artifacts converge under ``<repo>/var/<category>``
+  (or ``MARKET_OPERATOR_DATA_ROOT``), keeping code and ``config/`` anchored
+  at the deployment root.
 
-* `legacy`(默认):仍是仓库根下的旧目录 —— 现有实盘、脚本、测试行为**零变化**;
-* `portable`:所有运行期产物落到 `<repo>/var/{data,logs,runtime,reports,...}`,
-  `bootstrap` 在**全新主机**上自动启用,已有实盘必须显式 `mo migrate-data`
-  完成"复制 → 校验 → 激活",避免 runner 换目录后读不到旧 state。
-
-切换优先级(高 → 低):
-1. 环境变量 `MARKET_OPERATOR_LAYOUT=legacy|portable`
-2. 环境变量 `MARKET_OPERATOR_DATA_ROOT`(绝对/相对仓库根)→ portable
-3. `config/paths.json` 的 `layout` / `storage_root`
-4. `<repo>/var/.mo-layout.json` 标记(拷贝整个文件夹时随目录一起走)
-5. 默认 legacy
-
-刻意不按"目录是否存在"自动推断:空 `var/`、研究报告、测试临时目录都可能
-误触发切换;布局是**部署事实**,只能由人/迁移工具写入。
+Precedence (high -> low):
+1. ``MARKET_OPERATOR_LAYOUT`` env var (``legacy`` | ``portable``)
+2. ``MARKET_OPERATOR_DATA_ROOT`` (or ``MO_DATA_ROOT``) env var -> ``portable``
+3. ``config/paths.json`` (``layout`` / ``storage_root``)
+4. ``var/.mo-layout.json`` marker file
+5. Default ``legacy``
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 import contextlib
+from datetime import UTC, datetime
 import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterable
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from .exceptions import LayoutError
+from .heartbeat import beat_age_seconds
 
 _LOG = logging.getLogger(__name__)
 
@@ -53,40 +47,35 @@ CONFIG_REL = Path("config") / "paths.json"
 MARKER_REL = Path("var") / ".mo-layout.json"
 MIGRATION_NAME = "MIGRATION.json"
 _HASH_CHUNK_BYTES = 1 << 20
+_BYTES_PER_GB = 1 << 30
 _HEARTBEAT_FRESH_LIMIT_S = 600.0
 _GIT_LS_TIMEOUT_S = 60
 
-# 运行期类别。portable 下全部位于 <store>/<category>;legacy 下前四个沿用
-# 仓库根旧目录,其余(备份/导出/缓存/临时)始终放 `var/`,避免和源码混在一起。
-CATEGORIES = ("data", "logs", "runtime", "reports",
-              "backups", "exports", "cache", "tmp")
+CATEGORIES = ("data", "logs", "runtime", "reports", "backups", "exports", "cache", "tmp")
 _LEGACY_CATEGORIES = ("data", "logs", "runtime", "reports")
-
-# 迁移默认只搬"可丢但难重建"的运行期事实:日志与 runtime。`data/` 里既有
-# 研究 CSV 也有 git 跟踪文件,必须显式 --include-data;`reports/` 是研究
-# 产物(大量 git 跟踪),不参与迁移,避免把仓库变成两份。
 MIGRATE_CATEGORIES = ("logs", "runtime")
 
 
 def app_home() -> Path:
-    """仓库(或部署包)根目录;`MARKET_OPERATOR_HOME` 可覆盖(测试/多副本)。"""
+    """Repository (or deployment) root; overridable via ``MARKET_OPERATOR_HOME``."""
     raw = os.environ.get(HOME_ENV) or os.environ.get("MO_HOME")
     return Path(raw).expanduser().resolve() if raw else ROOT
 
 
-def _read_json(path: Path) -> dict:
+def _read_json(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        if path.exists():
+            _LOG.debug("failed to read JSON %s: %s", path, exc)
         return {}
 
 
-def _write_json_atomic(path: Path, payload: dict) -> None:
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                   encoding="utf-8")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -99,6 +88,10 @@ def _normalise_layout(value: object) -> str | None:
     return None
 
 
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
 def layout_config_path() -> Path:
     return app_home() / CONFIG_REL
 
@@ -108,7 +101,7 @@ def layout_marker_path() -> Path:
 
 
 def layout_mode() -> str:
-    """返回 `legacy` 或 `portable`(纯读取,不创建任何目录)。"""
+    """Return ``legacy`` or ``portable`` (read-only; creates no directories)."""
     env = _normalise_layout(os.environ.get(LAYOUT_ENV))
     if env is not None:
         return env
@@ -130,7 +123,7 @@ def is_portable() -> bool:
 
 
 def store_root() -> Path:
-    """portable 的根(`var/`);legacy 下也用于 backups/exports/cache/tmp。"""
+    """Storage root for ``portable`` layout (and auxiliary categories under ``legacy``)."""
     raw = os.environ.get(DATA_ROOT_ENV) or os.environ.get("MO_DATA_ROOT")
     if raw:
         p = Path(raw).expanduser()
@@ -183,11 +176,7 @@ def tmp_dir() -> Path:
 
 
 def resolve(rel: str | Path) -> Path:
-    """把配置里的相对路径解析到当前布局。
-
-    绝对路径原样返回(用户显式指定优先)。仅当首段是运行期类别时才改写;
-    `config/...`、`src/...` 等代码/配置路径永远锚定仓库根。
-    """
+    """Resolve a configured relative path under the active layout (absolute paths pass through)."""
     p = Path(rel)
     if p.is_absolute():
         return p
@@ -198,11 +187,7 @@ def resolve(rel: str | Path) -> Path:
 
 
 def resolve_existing(rel: str | Path) -> Path:
-    """只读解析:portable 下若新位置还没有、旧位置有,则回退旧位置。
-
-    仅用于"迁移未完成但已有人手工写了 config/paths.json"的只读场景;所有
-    写入路径必须用 `resolve`(严格),避免 state 被劈成两半。
-    """
+    """Read-only path resolution falling back to legacy location when portable target is absent."""
     p = Path(rel)
     if p.is_absolute():
         return p
@@ -215,27 +200,25 @@ def resolve_existing(rel: str | Path) -> Path:
 
 
 def ensure_layout() -> dict[str, Path]:
-    """创建全部运行期目录并返回类别 → 路径;幂等。"""
+    """Idempotently create all runtime category directories and standard runner subdirs."""
     out: dict[str, Path] = {}
     for name in CATEGORIES:
         p = category_root(name)
         p.mkdir(parents=True, exist_ok=True)
         out[name] = p
-    # runner 依赖的同级子目录(与 live_runner 的默认推导保持一致)
-    live = runtime_dir() / "live"
-    for sub in ("candles", "paper_check"):
-        (live / sub).mkdir(parents=True, exist_ok=True)
+    for sub in ("dual", "dual_paper"):
+        (runtime_dir() / sub).mkdir(parents=True, exist_ok=True)
     return out
 
 
-def activate_portable(*, storage_root: str = "var",
-                      reason: str = "manual") -> Path:
-    """写入 `config/paths.json` + `var/.mo-layout.json`(不做任何迁移)。
-
-    调用方必须先完成数据复制与校验;本函数只负责"从下一个进程开始生效"。
-    """
-    cfg = {"layout": PORTABLE_LAYOUT, "storage_root": storage_root,
-           "activated_at_utc": _now_iso(), "reason": reason}
+def activate_portable(*, storage_root: str = "var", reason: str = "manual") -> Path:
+    """Write portable layout activation files (performs no file migration)."""
+    cfg = {
+        "layout": PORTABLE_LAYOUT,
+        "storage_root": storage_root,
+        "activated_at_utc": _now_iso(),
+        "reason": reason,
+    }
     path = layout_config_path()
     _write_json_atomic(path, cfg)
     _write_json_atomic(layout_marker_path(), cfg)
@@ -243,19 +226,16 @@ def activate_portable(*, storage_root: str = "var",
 
 
 def activate_legacy(*, reason: str = "manual") -> None:
-    """显式回到旧目录(保留 var 数据,不删除任何文件)。"""
-    _write_json_atomic(layout_config_path(),
-                       {"layout": LEGACY_LAYOUT, "reason": reason,
-                        "activated_at_utc": _now_iso()})
+    """Explicitly revert to legacy layout without deleting ``var/`` contents."""
+    _write_json_atomic(
+        layout_config_path(),
+        {"layout": LEGACY_LAYOUT, "reason": reason, "activated_at_utc": _now_iso()},
+    )
     with contextlib.suppress(FileNotFoundError):
         layout_marker_path().unlink()
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def human_bytes(n: int | float) -> str:
+def human_bytes(n: float) -> str:
     """Format byte counts into compact human-readable units (B/KB/MB/GB/TB)."""
     val = float(n)
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -281,19 +261,13 @@ def file_sha256(path: Path, *, chunk: int = _HASH_CHUNK_BYTES) -> str:
     """Compute hex SHA-256 digest of a file in streaming chunks."""
     digest = hashlib.sha256()
     with path.open("rb") as fh:
-        while True:
-            blob = fh.read(chunk)
-            if not blob:
-                break
+        while blob := fh.read(chunk):
             digest.update(blob)
     return digest.hexdigest()
 
 
-_sha256 = file_sha256  # Backward-compatible private alias
-
-
 def layout_report() -> dict[str, Any]:
-    """当前布局的机器可读快照(doctor/status/package 使用)。"""
+    """Return a machine-readable snapshot of the active directory layout."""
     cats = {name: str(category_root(name)) for name in CATEGORIES}
     return {
         "home": str(app_home()),
@@ -309,6 +283,7 @@ def layout_report() -> dict[str, Any]:
 
 
 def dir_size(path: str | Path) -> tuple[int, int]:
+    """Return ``(total_bytes, file_count)`` recursively under ``path``."""
     total = 0
     count = 0
     root = Path(path)
@@ -330,11 +305,15 @@ def disk_usage(path: str | Path | None = None) -> dict[str, Any]:
     while not probe.exists() and probe.parent != probe:
         probe = probe.parent
     usage = shutil.disk_usage(probe)
-    return {"path": str(target), "probe": str(probe),
-            "total": usage.total, "used": usage.used, "free": usage.free,
-            "free_gb": round(usage.free / (1 << 30), 3),
-            "used_pct": round(100.0 * usage.used / usage.total, 1)
-            if usage.total else 0.0}
+    return {
+        "path": str(target),
+        "probe": str(probe),
+        "total": usage.total,
+        "used": usage.used,
+        "free": usage.free,
+        "free_gb": round(usage.free / _BYTES_PER_GB, 3),
+        "used_pct": round(100.0 * usage.used / usage.total, 1) if usage.total else 0.0,
+    }
 
 
 def category_usage() -> dict[str, dict[str, Any]]:
@@ -342,8 +321,7 @@ def category_usage() -> dict[str, dict[str, Any]]:
     for name in CATEGORIES:
         p = category_root(name)
         size, files = dir_size(p)
-        out[name] = {"path": str(p), "bytes": size, "files": files,
-                     "exists": p.exists()}
+        out[name] = {"path": str(p), "bytes": size, "files": files, "exists": p.exists()}
     return out
 
 
@@ -353,17 +331,21 @@ def legacy_snapshot() -> dict[str, dict[str, Any]]:
     for name in _LEGACY_CATEGORIES:
         p = home / name
         size, files = dir_size(p)
-        out[name] = {"path": str(p), "exists": p.exists(),
-                     "bytes": size, "files": files}
+        out[name] = {"path": str(p), "exists": p.exists(), "bytes": size, "files": files}
     return out
 
 
 def _git_tracked(home: Path) -> set[str]:
-    """git 跟踪文件(相对 posix)。非 git 目录返回空集。"""
+    """Return git-tracked POSIX relative paths under ``home``, or empty set if unavailable."""
     try:
-        out = subprocess.run(["git", "-C", str(home), "ls-files", "-z"],
-                             capture_output=True, timeout=_GIT_LS_TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError):
+        out = subprocess.run(
+            ["git", "-C", str(home), "ls-files", "-z"],
+            capture_output=True,
+            timeout=_GIT_LS_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _LOG.debug("git ls-files unavailable under %s: %s", home, exc)
         return set()
     if out.returncode != 0:
         return set()
@@ -425,36 +407,43 @@ def _remove_migrated_sources(
     return deleted, tracked_skipped
 
 
-def migrate_legacy(*, move: bool = False, include_data: bool = False,
-                   force: bool = False, dry_run: bool = False,
-                   categories: Iterable[str] | None = None) -> dict[str, Any]:
-    """把旧目录复制到 `var/`,逐文件 sha256 校验通过后才激活 portable。
+def _guard_fresh_heartbeats(home: Path) -> None:
+    for rel in (Path("runtime") / "dual" / "heartbeat.json", Path("runtime") / "live" / "heartbeat.json"):
+        hb_doc = _read_json(home / rel)
+        if not hb_doc:
+            continue
+        age = beat_age_seconds(hb_doc)
+        if age is not None and age < _HEARTBEAT_FRESH_LIMIT_S:
+            raise LayoutError(f"实盘心跳仍新鲜({rel.as_posix()}, age={age:.0f}s);请先停止 runner 或加 --force")
 
-    * 默认只迁 `logs` / `runtime`;`data` 需 `include_data=True`;
-    * `move=True` 只删除**已校验且未被 git 跟踪**的原文件(git 跟踪的
-      研究 CSV 留在仓库,避免 `git status` 出现大批删除);
-    * runner 心跳新鲜时拒绝迁移(可用 `force=True` 演练),防止边跑边搬;
-    * 任一步失败 → 不写激活配置,原目录不动。
-    """
+
+def _rel_to_home(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(app_home()).as_posix()
+    except ValueError:
+        return str(path.resolve())
+
+
+def migrate_legacy(
+    *,
+    move: bool = False,
+    include_data: bool = False,
+    force: bool = False,
+    dry_run: bool = False,
+    categories: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Copy legacy runtime directories to ``var/``, SHA-256 verify, then activate portable layout."""
     home = app_home()
     if is_portable():
         raise LayoutError("当前已是 portable 布局;如需重迁先 activate_legacy()")
     cats = tuple(categories or MIGRATE_CATEGORIES)
     if include_data and "data" not in cats:
-        cats = cats + ("data",)
+        cats = (*cats, "data")
     unknown = [c for c in cats if c not in _LEGACY_CATEGORIES]
     if unknown:
         raise LayoutError(f"不可迁移的类别:{unknown}")
-
-    heartbeat = home / "runtime" / "live" / "heartbeat.json"
-    hb_doc = _read_json(heartbeat)
-    # `dry_run` 不落任何字节,连心跳闸门也放行:运维需要"先看清单再决定停机"。
-    if hb_doc and not force and not dry_run:
-        from . import heartbeat as hb
-        age = hb.beat_age_seconds(hb_doc)
-        if age is not None and age < _HEARTBEAT_FRESH_LIMIT_S:
-            raise LayoutError(
-                f"实盘心跳仍新鲜(age={age:.0f}s);先 `mo stop` 或加 --force")
+    if not force and not dry_run:
+        _guard_fresh_heartbeats(home)
 
     target_home = store_root()
     tracked = _git_tracked(home) if move else set()
@@ -487,17 +476,19 @@ def migrate_legacy(*, move: bool = False, include_data: bool = False,
     if errors or dry_run:
         return result
 
-    # 只有全部校验通过才落迁移清单并激活;清单本身是回滚/审计证据。
-    manifest = {"schema": 1, "migrated_at_utc": _now_iso(),
-                "home": str(home), "target": str(target_home),
-                "categories": list(cats), "files": entries}
+    manifest = {
+        "schema": 1,
+        "migrated_at_utc": _now_iso(),
+        "home": str(home),
+        "target": str(target_home),
+        "categories": list(cats),
+        "files": entries,
+    }
     _write_json_atomic(target_home / MIGRATION_NAME, manifest)
 
     deleted = 0
     if move:
-        deleted, result["tracked_skipped"] = _remove_migrated_sources(
-            entries, home, tracked, cats
-        )
+        deleted, result["tracked_skipped"] = _remove_migrated_sources(entries, home, tracked, cats)
 
     activate_portable(storage_root=_rel_to_home(target_home), reason="migrate")
     ensure_layout()
@@ -506,9 +497,45 @@ def migrate_legacy(*, move: bool = False, include_data: bool = False,
     return result
 
 
-def _rel_to_home(path: Path) -> str:
-    try:
-        return path.resolve().relative_to(app_home()).as_posix()
-    except ValueError:
-        return str(path.resolve())
-
+__all__ = [
+    "CATEGORIES",
+    "CONFIG_REL",
+    "DATA_ROOT_ENV",
+    "HOME_ENV",
+    "LAYOUT_ENV",
+    "LEGACY_LAYOUT",
+    "MARKER_REL",
+    "MIGRATE_CATEGORIES",
+    "MIGRATION_NAME",
+    "PORTABLE_LAYOUT",
+    "ROOT",
+    "activate_legacy",
+    "activate_portable",
+    "app_home",
+    "backup_dir",
+    "cache_dir",
+    "category_root",
+    "category_usage",
+    "data_dir",
+    "dir_size",
+    "disk_usage",
+    "ensure_layout",
+    "export_dir",
+    "file_sha256",
+    "human_bytes",
+    "is_portable",
+    "layout_config_path",
+    "layout_marker_path",
+    "layout_mode",
+    "layout_report",
+    "legacy_snapshot",
+    "log_dir",
+    "migrate_legacy",
+    "report_dir",
+    "resolve",
+    "resolve_existing",
+    "runtime_dir",
+    "soften_stdio",
+    "store_root",
+    "tmp_dir",
+]

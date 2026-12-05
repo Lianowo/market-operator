@@ -1,24 +1,26 @@
+# Python & local tooling caches
 __pycache__/
 *.pyc
 *.egg-info/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .venv/
-data/tape/
-data/aggtrades/
-reports/flow_study_events_*.csv
+
+# Runtime state, logs, and portable store
 runtime/
 logs/
 var/
-# 布局是部署事实(含本机绝对路径),不进版本库
+
+# Local deployment layout and credentials (never commit)
 config/paths.json
 config/secrets.env
 secrets.env
-# 会话日历的逐标的登记是运行数据(随交易所上下架变化),不进版本库
+
+# Dynamic RWA session calendar data (refreshed per host)
 data/calendars/overrides.json
 data/calendars/assignments.json
 
-reports/_storage_growth.json
-reports/_storage_manifest.jsonl
-# reports/ 与 docs/ 一律不入库(非代码产物,按需再生;不保留引证链)
+# Generated reports and local docs (reproducible artifacts)
 reports/
 docs/

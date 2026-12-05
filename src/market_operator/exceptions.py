@@ -1,9 +1,9 @@
 """Unified domain exception hierarchy for ``market_operator``.
 
 All custom business exceptions inherit from :class:`MarketOperatorError`, which
-itself subclasses :class:`RuntimeError` so existing callers catching
-``RuntimeError`` remain 100% compatible while enabling precise domain-level
-error handling and structured logging.
+subclasses :class:`RuntimeError` so callers catching ``RuntimeError`` remain
+compatible while enabling precise domain-level error handling and structured
+logging.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ class DataIntegrityError(MarketOperatorError):
 
 
 class StrategyExecutionError(MarketOperatorError):
-    """Invariant violation during strategy, broker, or campaign execution."""
+    """Invariant violation during strategy, broker, or replay execution."""
 
 
 class ExchangeError(MarketOperatorError):
@@ -60,14 +60,14 @@ class LockAcquisitionError(MarketOperatorError):
 
 
 __all__ = [
-    "MarketOperatorError",
     "ConfigurationError",
-    "DataIntegrityError",
-    "StrategyExecutionError",
-    "ExchangeError",
     "CredentialsError",
+    "DataIntegrityError",
+    "ExchangeError",
     "LayoutError",
+    "LockAcquisitionError",
+    "MarketOperatorError",
     "NotificationError",
     "RateLimitError",
-    "LockAcquisitionError",
+    "StrategyExecutionError",
 ]

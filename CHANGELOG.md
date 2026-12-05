@@ -1,5 +1,75 @@
 # Changelog
 
+## [v8.0.0] — 2026-12-05 — 统一无钟干净流动性地图五流核心（`Clean-Map PURE5`）与旧版彻底退役
+
+完成从旧版多核体系向第一性原理 **无钟干净流动性地图五流核心（`v8.0 Clean-Map PURE5`）** 的完整代际切换，彻底移除全部旧版 `v6.0`（`dual_*` / `status.py` / `config/dual_core.json`）及未用策略残留，并同步升级全部配套看护、定时任务、存储治理、资金费刷新脚本与实盘执行链路：
+
+- **干净流动性地图与三周期原生五流引擎（[`src/market_operator/zc_signals.py`](src/market_operator/zc_signals.py)）**：
+  - `CleanLiquidityEngine`：采用精确 1D Morse 持久度 + 双层记忆池 + 完全连锁相邻带合并（`gap <= 0.65σ, max_width <= 1.15σ`）以及 $O(1)$ 懒衰减因果 `POC`，消除历史僵尸高点饿死新池；
+  - 统一原生三周期五流（`1D / 4H / 1H`，零 `15m` 噪声）：`breakout_4h`、`fractal_4h`（`1D→4H` HL-BOS）、`intraday_1h`（`4H→1H` HL-BOS）、`spring_4h`、`spring_1d`；严格满足 `Scale(1e-4)` & `Mirror(1/P)` 0-diff 不变性与零前视因果；
+  - 清除已证伪/未用策略残留（`FlipZone`、`KIND_RETEST`、`swept_*`、`htf_trend`）。
+- **角色匹配减仓、净手续费保本与实盘护栏（[`zc_config.py`](src/market_operator/zc_config.py) / [`zc_ledger.py`](src/market_operator/zc_ledger.py) / [`zc_runner.py`](src/market_operator/zc_runner.py)）**：
+  - 趋势流 `50%` / 弹簧流 `35%`（`runner_snowball` 支持 `0%` 纯保本）+ 净手续费保本 `BE_FEE` + 单向总仓位上限 `max_total_same_dir = 4` + 跳空护栏 `0.35R` + 过期信号防追高 `900s` + 外部实盘仓位防撞盾 + 实盘成交均价同步与 Telegram 实时播报；
+  - 40 币全样本单账本回测基准：`balanced (10kU) = 169,693U (+1,597%), MaxDD 32.1%, Sharpe +2.56`；`snowball (150U) = 23,302U (+15,435%), MaxDD 63.3%, Sharpe +2.54`（`1.5x` 重摩擦仍 `11,557U / +7,604%` 零爆仓）。
+- **彻底退役旧策略与配套设施升级**：
+  - 永久删除 `dual_config.py / dual_signals.py / dual_ledger.py / dual_runner.py / status.py / config/dual_core.json / scripts/dual_*.py / tools/schedule/dual_supervisor.cmd / tests/test_dual_core.py`，并在 [`tests/test_layering.py`](tests/test_layering.py) 的 `RETIRED` 门禁中永久锁定禁止回流；
+  - 上线 [`scripts/zc_runner.py`](scripts/zc_runner.py)、[`scripts/zc_supervisor.py`](scripts/zc_supervisor.py)、[`scripts/zc_status.py`](scripts/zc_status.py) 与 [`tools/schedule/zc_supervisor.cmd`](tools/schedule/zc_supervisor.cmd)，更新 [`scripts/fetch_funding.py`](scripts/fetch_funding.py)、[`scripts/storage_gc.py`](scripts/storage_gc.py)、[`cli.py`](src/market_operator/cli.py)、[`tests/test_config_hygiene.py`](tests/test_config_hygiene.py) 与 [`README.md`](README.md)。
+
+## [v6.0.0] — 2026-12-04 — 纯 K 线多尺度二维读图三核引擎（`topo_escape` `1H→15m` + 跨尺度槽位隔离与马科维茨配权）
+
+在严格零 AI、零盘口深度/订单流（L2/CVD）、零拟合特征的前提下，经过 180 万根 K 线五大纯数学二维读图范式（滚动势阱、有监督场学习、因果持续拓扑悬崖、正交层流逃逸积分、多尺度微观拒绝）的系统证伪与真实 `Broker` 撮合验证，正式上线第三正交子核心 **`topo_escape`（`1H→15m` 拓扑悬崖层流逃逸）**，将实盘引擎升级为 **v6.0 Multi-Scale Tri-Core（4H 摆动双核 `kinetic` + `elastic` × 15m 战术二维读图核心 `topo_escape`）**：
+
+- **新增纯数学跨尺度二维读图引擎（[`src/market_operator/dual_signals.py`](src/market_operator/dual_signals.py)）**：
+  - `scan_topo_escape_signals`：在引擎内部将活跃 `15m` K 线严格因果重采样为时钟对齐的已收盘 `1H` 宏观 K 线，通过双尺度持续同调（`3.0 / 6.0`）追踪宏观不动水平拓扑悬崖与二维可见性支配筛选；
+  - 在细尺度（`15m`）上对单根 K 线执行精确正交分解（位移 $\Delta = C - O$、路径长 $L_{\text{path}} = 2(H-L)-|\Delta|$），以连续层流逃逸功积分 $\Phi_{\text{acc}}$ 搭配连续反高潮真空弹性应变衰减自然抑制单棒垂直逼空追高，并强制对齐 `1H` 宏观二维时空速度优势（`win=40`）与 `1.5 × 1H_ATR` 结构止损底线，分段 `50%@1.5R + 50%@3.0R` 止盈（默认 `96` 根 15m 棒 = 24h 超时）。
+- **跨尺度组合架构隔离与马科维茨切点配权（[`dual_config.py`](src/market_operator/dual_config.py) / [`dual_ledger.py`](src/market_operator/dual_ledger.py) / [`dual_runner.py`](src/market_operator/dual_runner.py) / [`config/dual_core.json`](config/dual_core.json)）**：
+  - 新增 `sleeve_scale_group` 与 `stop_cooldown_key` 单一事实源：将 `15m` 战术层（`tactical`）与 `4H/2H` 摆动层（`swing`）的方向槽位计数与止损冷却期彻底隔离，消除跨尺度抢占槽位与 4H 止损反锁 15m 24 小时的互相干扰，同时保留全局 `Broker` 硬风险上限（`24%` 总止损风险 / `15%` 同向止损风险）与单账户同向去重；
+  - `dual_runner.py` 新增并发 `_fetch_topo_series`（自动选取 24h 成交额前 8 主流加密标的，冷启动拉取 `1600` 根 `15m` K 线 = 400 根 1H 完整覆盖 `336h` 最大悬崖寿期，热态仅按 15m 收盘增量刷新）；
+  - 按实证日收益低相关性（`ρ = +0.110 ~ +0.134`）与二资产马科维茨切点公式锁定 `topo_escape` 风险配权（`steady` `0.6%` / `conservative` `0.5%` / `growth` `0.9%` / `small_account` `1.5%` / `small_account_turbo` `1.6%`）。
+- **全量数学门禁与 5 档 × 3 场景未打补丁生产实盘基准（15/15 全胜）**：
+  - [`tests/test_dual_core.py`](tests/test_dual_core.py) 新增 Gate 20 锁定 `topo_escape` 价格尺度不变性、零成交量不变性、加法镜像反射对称、跨小时边界零未来函数、平盘压缩不变性、真实 `Broker` 混合周期回放及 `DualCoreRunner` 纸面/实盘一致；全仓 `pytest` 162/162、`ruff` 0 错、`mypy` 28/28 0 错；
+  - 独立 `topo_escape`（仅 4 主流 `BTC/ETH/SOL/DOGE`）：2 年全量夏普 `+1.47`（`PF=1.58`，距悬崖中位数 `+1.03%`），样本外 `1.0x` 夏普 `+1.27`（距悬崖 `+0.86%`），样本外 `1.5x` 压力成本夏普 `+1.69`（`WR=56.7%`, `PF=1.97`）；
+  - 三核生产引擎相对 v5.1 双核实现 **5 档 × 3 场景（2 年全量 / 样本外 1.0x / 样本外 1.5x）15/15 全面胜出**：`steady` 500U 2 年收益 `+482.1% → +620.0%` 且最大回撤 `11.88% → 11.27%`（`Q=9/9`），样本外 `1.0x` 收益 `+180.6% → +205.2%`（夏普 `+5.29 → +5.37`），样本外 `1.5x` 收益 `+131.0% → +153.2%`（夏普 `+4.43 → +4.68`）。
+
+## [v5.1.0] — 2026-12-04 — 纯 OHLC 跨尺度二维突破优先级升级（最优传输 + 满实体推进 + 宏观二维时空流）
+
+经 40 标的 × 2 年全量历史（真实 `Broker` 撮合 + 真实历史资金费 + 1.0x/1.5x 双重成本 + 55%/45% 严格时间因果样本外 + 5 档实盘配置 + 宽参数高原稳健性）系统证伪与消融验证，将 `Kinetic` 突破排序从旧的一维 `ret30` 横截面追高升级为**纯二维多尺度几何质量排序**（零拟合参数、零硬过滤、零额外交易所 API 调用，回放 `dual_ledger.py` 与实盘 `dual_runner.py` 100% 同源）：
+
+- **新增二维纯数学原语（[`src/market_operator/dual_signals.py`](src/market_operator/dual_signals.py)）**：
+  - `compute_optimal_transport_w1`：8 棒有向 1-Wasserstein 实体质量迁移（衡量突破前后 K 线实体质量分布是否真正跨越流动性边界）；
+  - `compute_directional_body_commitment`：3 棒满实体连续推进效率（刻画满实体 K 线组合控制权）；
+  - 叠加 120 棒（20 日）跨尺度宏观二维时空速度优势 `compute_impulse_dominance(..., win=120)`，以无魔法常数的二进有理权重组合为 `OT_W1(8) + 0.5 * FullBody(3) + 0.25 * MacroFlow(120)`，并移除 `score_signal_priority` 中会拖累样本外表现的一维 `ret30` 横截面偏置。
+- **数学不变性与实盘口径验证**：
+  - [`tests/test_dual_core.py`](tests/test_dual_core.py) 新增 Gate 19 锁定价格尺度不变（含 `1e-5` 极端缩放）、多空镜像反射对称、零成交量、平盘压缩与跨 120 棒边界严格前缀因果零未来函数；
+  - 40 标的 2 年真实资金费复利对比（`steady` 500U）：全量 2 年收益 `+352% → +482%`（夏普 `+3.51 → +4.34`）、严格样本外 11 个月 `1.0x` 收益 `+111% → +181%`（夏普 `+3.79 → +5.29`）、`1.5x` 高压成本最大回撤 `10.7% → 7.4%`（夏普 `+3.75 → +4.43`），全部 5 套实盘档位严格胜出。
+
+## [v4.0.0] — 2026-12-03 — 五核架构深度重构、静态门禁与全仓文档收束
+
+在不改变任何策略数学语义与回放/实盘数值结果的前提下（144 项全量单元测试与全部数学不变性门禁 100% 通过），按严格 Python 架构规范完成全仓 28 个生产源码文件、测试套件、CI 与文档的全面收束：
+
+- **严格单向分层（6 层 DAG）与零死代码**：
+  - 删除 `heartbeat.py` 中 ~100 行退役 v3 `live_runner` 兜底及对 `bitget_live.py` 的非法跨层导入，引入 `GuardableRunner` 协议实现单向解耦；
+  - 删除 `charts.py` / `tg.py` 中退役的 v3 `render_level_map_png`、`timeframes.py` 中退役的 `cascade_label`、`paths.py` 与 `sessions.py` 中冗余私有别名及 `broker.py` 死方法；
+  - 新增 [`src/market_operator/status.py`](src/market_operator/status.py) 收敛 `cli.py` 与 `scripts/dual_status.py` 的状态快照与格式化重复逻辑；在 `dual_config.py` / `dual_signals.py` 中沉淀 `resolve_sleeve_tp_and_hold`、`resolve_unified_tier_mult`、`compute_cross_sectional_rank`、`passes_stop_cost_gate`、`score_signal_priority` 供 `dual_ledger.py` 与 `dual_runner.py` 同源复用；
+  - `dual_runner.py` 复用 `broker.floor_step` 与 `BitgetLiveClient.usdt_volume` 公开方法，消除跨模块私有访问与重复实现。
+- **算法与空间/时间复杂度优化**：
+  - `dual_signals.py` 将 `_compute_universe_cohesion` 升级为 BLAS 矩阵-向量化 Pearson 相关系数计算，`scan_cascade_signals` 升级为 O(m) 前缀和向量化扫描，`scan_cohesive_leader_lag_signals` 改为按需惰性构建 `ts_to_idx`；
+  - `dual_ledger.py` 将组合占位统计合并为单遍 O(N) `_count_unified_occupancy`，横截面排名改为按候选集惰性计算；
+  - `sessions.py` 将 `_bucket()` 优化为纯整数 O(1) 运算并缓存编译正则；`scripts/learn_sessions.py` 将去重从 O(N²) 优化为 O(1) 键集并合并日历掩码单遍统计；`scripts/storage_gc.py` 复用 `inventory` 结果消除双重全盘遍历并改为流式迭代。
+- **数据不可变性、异常处理统一与实盘缺陷修复**：
+  - `prepare_ohlc_series` 返回只读 `MappingProxyType`、`tuple` K 线与写保护只读 NumPy 数组（`flags.writeable = False`）；`sessions.py` 缓存、`secrets_loader.py` 及 `Broker` 静态配置表全部冻结防篡改；
+  - 修复 `TelegramNotifier` 缺失 `flush()` 导致 `dual_runner.py` 关停时在 `suppress(Exception)` 内静默吞掉 `AttributeError` 的真实缺陷；
+  - 彻底清除 `dual_runner.py` 与 `dual_supervisor.py` 中 15 处静默 `suppress(Exception)` / `suppress(BitgetError)`，改为显式日志记录或领域异常；统一业务异常（`ConfigurationError` / `DataIntegrityError` / `StrategyExecutionError` / `ExchangeError`）；
+  - `scripts/dual_runner.py` 按 `paths.resolve` 与 `--mode` 动态解析日志目录；`scripts/storage_gc.py` 将 `runtime/dual/*` 与 `runtime/dual_paper/*` 纳入热档白名单。
+- **配置文件与 `.gitignore` 收束（零重复、零死键、严格 schema 校验）**：
+  - 精简 [`config/dual_core.json`](config/dual_core.json)：正式退役历史 `partitioned` 档位（`high_wr` / `small_account_hiwr`），清除 `profiles.steady`、`max_same_dir_per_ac`、`sleeves.*.tp_r/max_hold/kind/enabled`、`unified.tiers_scale` 等重复默认值以及死字段 `runtime.log_dir`，全部 5 个活跃统一抵押档位加载结果与修改前逐字段 100% 比特级等价；
+  - [`dual_config.py`](src/market_operator/dual_config.py) 新增 fail-closed 未知键校验（`ConfigurationError`）并对齐默认基线；[`scripts/dual_runner.py`](scripts/dual_runner.py) 取消硬编码 `_PROFILE_CHOICES` 改由配置唯一事实源动态校验；
+  - 收束 [`config/sessions.json`](config/sessions.json) 短数组紧凑排版（语义 SHA-256 100% 等价）并清理 [`.gitignore`](.gitignore) 中退役 v3 规则与冗余条目；新增 [`tests/test_config_hygiene.py`](tests/test_config_hygiene.py) 锁定配置完整性与无冗余门禁。
+- **现代语法、静态门禁与文档对齐**：
+  - 在 [`pyproject.toml`](pyproject.toml) 与 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 中配置 `ruff` + `mypy` 严格门禁（全仓 `ruff` 0 错、`mypy` 28 个生产文件 0 错）；
+  - 升级 [`tests/test_layering.py`](tests/test_layering.py) 静态锁定 6 层单向 DAG、零跨脚本导入、零星号导入、零 `setattr`、零静默吞异常、100% 完整类型注解、最大控制流嵌套深度 `<= 4`；新增不可变性与 `TelegramNotifier.flush()` 单元测试；
+  - 重写 [`README.md`](README.md) 完整对齐 v4.0 五核架构、模块/脚本/计划任务清单与运行命令，并修复 [`bootstrap.cmd`](bootstrap.cmd)、[`bootstrap.sh`](bootstrap.sh)、[`conftest.py`](conftest.py) 与 `tools/schedule/*.cmd` 中的过期引用。
+
 ## [Unreleased] — 2026-11-27 — 架构收敛、代码洁癖重构与文档对齐
 
 在不改变任何策略数值语义、风险参数与交易逻辑的前提下（`verify_strategy_parity.py` 6 组场景 `dev/test/full × 1.0x/1.5x` 逐笔交易、净值与计数器 **100% 比特级等价**），按严格 Python 工程规范完成全仓库代码与文档收束：

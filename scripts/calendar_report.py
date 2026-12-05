@@ -25,8 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from market_operator import sessions                                    # noqa: E402
-from market_operator.bitget_live import BitgetLiveClient                # noqa: E402
+from market_operator import sessions
+from market_operator.bitget_live import BitgetLiveClient
 
 
 def _rwa_symbols(symbols: str | None) -> list[str]:
@@ -35,7 +35,7 @@ def _rwa_symbols(symbols: str | None) -> list[str]:
     return BitgetLiveClient(None).rwa_symbols()
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--symbols",
@@ -59,7 +59,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="把 JSON 结果写到该文件(UTF-8,避免 PowerShell 重定向成 UTF-16)",
     )
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
 
     syms = _rwa_symbols(args.symbols)
     rows = [sessions.describe(s) for s in syms]
@@ -78,6 +82,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(text)
         return 0
+
     counts = Counter((r["calendar"], r["source"]) for r in rows)
     summary = ", ".join(f"{cal}:{src}={n}" for (cal, src), n in sorted(counts.items()))
     print(f"[rwa] n={len(rows)}  calendar/source={summary}")

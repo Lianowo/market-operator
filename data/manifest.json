@@ -12247,15 +12247,15 @@
     },
     "bitget_mix_funding/ANTUSDT.csv": {
       "path": "data/raw/funding/ANTUSDT.csv",
-      "sha256": "af3339d718c1816500c5995df1fa9f967066af988d0f6012e0fbb240882b687d",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "1273fe8f18dfd97d881c00155dcbf5d9d25b499565d1fbeb4cc9c0c9b7b512b6",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157363008
+        "start": 1795276800001,
+        "end": 1796081404162
       },
       "issues": []
     },
@@ -12387,29 +12387,29 @@
     },
     "bitget_mix_funding/COINUSDT.csv": {
       "path": "data/raw/funding/COINUSDT.csv",
-      "sha256": "5cc6267d81135d544401e5ca93ca761ab0969b1247b47fc84fde067f900617d2",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "ffc7f1db4f7e3cb6635ae42323f101ce33ab59855933b925aedc8cfc3403f56b",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157367771
+        "start": 1795276800001,
+        "end": 1796081404673
       },
       "issues": []
     },
     "bitget_mix_funding/CRCLUSDT.csv": {
       "path": "data/raw/funding/CRCLUSDT.csv",
-      "sha256": "9d4ac34e09feeddd49535d7e20903bfac80da7a4908f00544acdf2b33dac744f",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "5511bf28ed0188af60448f37f7e0c0510d35f993f8df3403d767c98ff6374f61",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157368224
+        "start": 1795276800001,
+        "end": 1796081405174
       },
       "issues": []
     },
@@ -12583,15 +12583,15 @@
     },
     "bitget_mix_funding/KORUUSDT.csv": {
       "path": "data/raw/funding/KORUUSDT.csv",
-      "sha256": "909fadf7440ee5f60d4c6395f18d2452f8f5ea655c46197f46e33cc0ce41fabc",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "d3a64a4997563169a09506a102e90ba800269c89eb149412511eff7ab679aed6",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157374723
+        "start": 1795276800001,
+        "end": 1796081405675
       },
       "issues": []
     },
@@ -12681,43 +12681,43 @@
     },
     "bitget_mix_funding/MSTRUSDT.csv": {
       "path": "data/raw/funding/MSTRUSDT.csv",
-      "sha256": "cfe25ed4774af37e0e9658068ca58acea0851c528ccab4a41dbadcdbf48ef74e",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "7850734af7597482990219c4c49303c24903c01a399000e6c316cbd391eb146f",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157378124
+        "start": 1795276800001,
+        "end": 1796081406158
       },
       "issues": []
     },
     "bitget_mix_funding/MSTUUSDT.csv": {
       "path": "data/raw/funding/MSTUUSDT.csv",
-      "sha256": "e3e910c1666d523ec8f542638a30b98a1e1b54baf42f88e316ae80e1cf7739a5",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "660a8cc34968a99837b7caae379b781312153edcfd336838738c3aee31b8e866",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157378571
+        "start": 1795276800001,
+        "end": 1796081406664
       },
       "issues": []
     },
     "bitget_mix_funding/MUUSDT.csv": {
       "path": "data/raw/funding/MUUSDT.csv",
-      "sha256": "c1ebbe3428fcb8653d71b7eda36c5586153ec2d24b1ba360ee8c70939a572452",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "1524cc12090d720f895e07b21c44efd9990d116ccf9d85b5d63ec3beb263d37a",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157379052
+        "start": 1795276800001,
+        "end": 1796081407158
       },
       "issues": []
     },
@@ -12779,29 +12779,29 @@
     },
     "bitget_mix_funding/NVDAUSDT.csv": {
       "path": "data/raw/funding/NVDAUSDT.csv",
-      "sha256": "5ec488fc8072550d01a732d48460dea649955fcfdc280dc0a1b219bd29c27319",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "683001a3816c5f9404728534ffe85de8bc66f9cc3b72c5079e798bb2302decc3",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157381356
+        "start": 1795276800001,
+        "end": 1796081407658
       },
       "issues": []
     },
     "bitget_mix_funding/OPENAIUSDT.csv": {
       "path": "data/raw/funding/OPENAIUSDT.csv",
-      "sha256": "f88f28d69d5fef78d9780deda198e405d60faa89deff17f29c48499d0f8375e7",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "2b477a4c1fc0b974bc6c8971b7a20c1a60b3b2ae043df8579b95fa801f93ea8e",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157381811
+        "start": 1795276800001,
+        "end": 1796081408160
       },
       "issues": []
     },
@@ -12863,15 +12863,15 @@
     },
     "bitget_mix_funding/QQQUSDT.csv": {
       "path": "data/raw/funding/QQQUSDT.csv",
-      "sha256": "1af57bdc6c0410d650aa10d7e6cc4761309e6bf43e7410ed882e8d2cd44eafcc",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "c36fe5a5676362fe2a6de912ff5cc7e97315e62aa5650e45ea55354b03fa278e",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157384102
+        "start": 1795276800001,
+        "end": 1796081408639
       },
       "issues": []
     },
@@ -12933,85 +12933,85 @@
     },
     "bitget_mix_funding/SKHYNIXUSDT.csv": {
       "path": "data/raw/funding/SKHYNIXUSDT.csv",
-      "sha256": "0d03221c399adf7c4e3514943a6f1c94f769d6268e30ffc5f1e06f764f4b48ac",
-      "rows": 540,
-      "ts_first": 1787212800000,
-      "ts_last": 1794974400000,
+      "sha256": "d39e587df33d49cade534e88cb86682be71e67cec125abd6e86c98224f6975b2",
+      "rows": 582,
+      "ts_first": 1787529600000,
+      "ts_last": 1795896000000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794974400001,
-        "end": 1795157386402
+        "start": 1795291200001,
+        "end": 1796081409122
       },
       "issues": []
     },
     "bitget_mix_funding/SKHYUSDT.csv": {
       "path": "data/raw/funding/SKHYUSDT.csv",
-      "sha256": "2877752d87c56fab56c5c9a758f1574caec3fd2df75ac785334ab41cd2dba9ea",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "10054c3515f0c418302e4eade0e069657578907f09a2e077d378246fcc9de06f",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157386878
+        "start": 1795276800001,
+        "end": 1796081409619
       },
       "issues": []
     },
     "bitget_mix_funding/SNDKUSDT.csv": {
       "path": "data/raw/funding/SNDKUSDT.csv",
-      "sha256": "1ade4bf43efc2ea74a7681806b2f4d284833f80916b807d6f8b2177327b88401",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "4d27726449effa7d43b4b9ab20e41d570e6c04827b71536cc1d3380805c29ca2",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157387369
+        "start": 1795276800001,
+        "end": 1796081410057
       },
       "issues": []
     },
     "bitget_mix_funding/SNXXUSDT.csv": {
       "path": "data/raw/funding/SNXXUSDT.csv",
-      "sha256": "81430dda6d61b18e4130686ed0d5190792e49543817d8e99364623ba8aa722ee",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "f776d00a12d0d9fddcae80c71127d297d475cfc91827b028c4b434883dc8cd2a",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157387895
+        "start": 1795276800001,
+        "end": 1796081410533
       },
       "issues": []
     },
     "bitget_mix_funding/SOXLUSDT.csv": {
       "path": "data/raw/funding/SOXLUSDT.csv",
-      "sha256": "739811d479afcb59543dc1055d542bd20fadc43c800a80d36a7a8938bd1bc76d",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "d44211679e595e9ee4c96fbf684ef7bd9afceba964f743cbc2a4d5435d1e08c2",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157388367
+        "start": 1795276800001,
+        "end": 1796081410994
       },
       "issues": []
     },
     "bitget_mix_funding/SOXSUSDT.csv": {
       "path": "data/raw/funding/SOXSUSDT.csv",
-      "sha256": "8703d2fa517a50c27a49a9bc8196ac9f8eb719dabc38fcc7eaeaf087f41aea56",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "c219045d0ddc4dc9172f378cc2f2eef143eb78740ef8a8a30912ecadd78b42db",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157388878
+        "start": 1795276800001,
+        "end": 1796081411418
       },
       "issues": []
     },
@@ -13031,15 +13031,15 @@
     },
     "bitget_mix_funding/SPCXUSDT.csv": {
       "path": "data/raw/funding/SPCXUSDT.csv",
-      "sha256": "00118f6d0c4121e6306ad50a02580d7b9a436a974c4757a2ddd3c5cce63ccef8",
-      "rows": 270,
-      "ts_first": 1787212800000,
-      "ts_last": 1794960000000,
+      "sha256": "1449d3825ff498356f860e670c86667b0bf23eb0bd168dca86e7c2dbb8e3143d",
+      "rows": 291,
+      "ts_first": 1787529600000,
+      "ts_last": 1795881600000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794960000001,
-        "end": 1795157389958
+        "start": 1795276800001,
+        "end": 1796081411882
       },
       "issues": []
     },
@@ -13157,43 +13157,43 @@
     },
     "bitget_mix_funding/XAGUSDT.csv": {
       "path": "data/raw/funding/XAGUSDT.csv",
-      "sha256": "d6c34454bb118940c0723998fe8784e2f369037ec71157cb36c48d206115fb4b",
-      "rows": 540,
-      "ts_first": 1787212800000,
-      "ts_last": 1794974400000,
+      "sha256": "853aca9c53158f5c8d1ff016f0643245b19cdc97713480457a7a1ed5e601d653",
+      "rows": 582,
+      "ts_first": 1787529600000,
+      "ts_last": 1795896000000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794974400001,
-        "end": 1795157395948
+        "start": 1795291200001,
+        "end": 1796081412330
       },
       "issues": []
     },
     "bitget_mix_funding/XAUTUSDT.csv": {
       "path": "data/raw/funding/XAUTUSDT.csv",
-      "sha256": "5df15cf9bfab6693a3ab63d09f94742a1e9f6c553f22e4db580ee58d271c8efb",
-      "rows": 540,
-      "ts_first": 1787212800000,
-      "ts_last": 1794974400000,
+      "sha256": "67dd4491fce9a3d562d72ebc192457332183b6e7c07f8ebff5f644620a857e04",
+      "rows": 582,
+      "ts_first": 1787529600000,
+      "ts_last": 1795896000000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794974400001,
-        "end": 1795157396604
+        "start": 1795291200001,
+        "end": 1796081412766
       },
       "issues": []
     },
     "bitget_mix_funding/XAUUSDT.csv": {
       "path": "data/raw/funding/XAUUSDT.csv",
-      "sha256": "df33612160818bf53dffa70fce486bde6719ac0340917d6eeee6eec0a9406923",
-      "rows": 540,
-      "ts_first": 1787212800000,
-      "ts_last": 1794974400000,
+      "sha256": "62a4ce4fe9ae2accb1e40774f06f0c02f35e100acaf94b95a33837b290f10314",
+      "rows": 582,
+      "ts_first": 1787529600000,
+      "ts_last": 1795896000000,
       "source": "bitget_mix/market/history-fund-rate",
       "note": "settlements every 4h or 8h (exchange fundInterval); signed rate",
       "window": {
-        "start": 1794974400001,
-        "end": 1795157397100
+        "start": 1795291200001,
+        "end": 1796081413227
       },
       "issues": []
     },

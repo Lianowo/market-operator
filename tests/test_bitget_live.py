@@ -15,15 +15,15 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
+import sys
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from market_operator.bitget_live import BitgetError, BitgetLiveClient  # noqa: E402
+from market_operator.bitget_live import BitgetError, BitgetLiveClient
 
 SECRETS = {"BITGET_API_KEY": "k", "BITGET_SECRET_KEY": "s",
            "BITGET_PASSPHRASE": "p"}
@@ -269,7 +269,9 @@ def test_http_429_sleeps_retry_after_not_the_linear_backoff(monkeypatch):
 
             class _R:
                 status_code = 429 if self.n == 1 else 200
-                headers = {"Retry-After": "4"}
+
+                def __init__(self_inner):
+                    self_inner.headers = {"Retry-After": "4"}
 
                 def json(self_inner):
                     if self.n == 1:

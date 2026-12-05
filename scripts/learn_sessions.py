@@ -39,29 +39,35 @@ Bitget 的合约接口**没有底层交易所/交易时段字段**(实测只有 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
+import logging
 from pathlib import Path
 import re
 import statistics
 import sys
 import threading
 import time
+from types import MappingProxyType
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import requests
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 
-from market_operator import heartbeat as hb                                # noqa: E402
-from market_operator import paths                                          # noqa: E402
-from market_operator import sessions                                       # noqa: E402
-from market_operator.bitget_live import BitgetLiveClient                   # noqa: E402
-from market_operator.timeframes import MS_PER_DAY                          # noqa: E402
+from market_operator import heartbeat as hb
+from market_operator import paths, sessions
+from market_operator.bitget_live import BitgetLiveClient
+from market_operator.exceptions import ExchangeError
+from market_operator.timeframes import MS_PER_DAY, MS_PER_SECOND
+
+_LOG = logging.getLogger(__name__)
 
 OUT_PATH = paths.data_dir() / "calendars" / "assignments.json"
 ET = ZoneInfo("America/New_York")
@@ -69,6 +75,14 @@ MS_DAY = MS_PER_DAY
 MS_HALF_HOUR = 1_800_000
 CME_MAINT_HOUR_ET = 17
 _MISS_DIFF = 999.0
+_MIN_DENSITY_SAMPLE = 10
+_NATIVE_TOKEN_PRICE_TOL = 0.05
+_FUTURES_LEVER_HINT = 50.0
+_FUTURES_FUND_INTERVAL_H = 4
+_MAX_UNWRAP_CANDIDATES = 2
+_PROGRESS_STEP = 25
+_USER_AGENT = "Mozilla/5.0"
+
 _DIRECT_INSTRUMENT_TYPES = frozenset({"EQUITY", "ETF", "INDEX", "FUTURE", "CURRENCY"})
 _SEARCH_QUOTE_TYPES = frozenset({"EQUITY", "ETF", "FUTURE", "CURRENCY"})
 
@@ -76,7 +90,7 @@ _SEARCH_QUOTE_TYPES = frozenset({"EQUITY", "ETF", "FUTURE", "CURRENCY"})
 ISO_METALS = frozenset({"XAU", "XAG", "XPT", "XPD"})
 
 # 纯交易所代码 → config/sessions.json 日历分类(零个股代码)
-EXCHANGE_TO_CAL: Mapping[str, str] = {
+EXCHANGE_TO_CAL: Mapping[str, str] = MappingProxyType({
     # 美国现货股市(NYSE / Nasdaq / Arca / BATS / AMEX)
     "NMS": "us_equity", "NYQ": "us_equity", "NGM": "us_equity",
     "NCM": "us_equity", "ASE": "us_equity", "PCX": "us_equity",
@@ -99,7 +113,7 @@ EXCHANGE_TO_CAL: Mapping[str, str] = {
     "CME": "us_index_futures",
     "CBT": "us_index_futures",
     "CCY": "fx",
-}
+})
 
 _DERIV_WRAPPER_MARKS = (
     "derivative", "tokenized", "xstock", "perpetual", "perp", "synthetic", "gds",
@@ -108,10 +122,37 @@ _STRIP_WRAPPER_RE = re.compile(
     r"\((?:derivatives|xstock|tokenized[^)]*)\)|\b(?:usd|gds|co\.,?\s*ltd\.?|inc\.?|jsc\s*ltd\.?|corp\.?|holdings?)\b",
     re.IGNORECASE,
 )
+_TWO_LETTER_PREFIX_RE = re.compile(r"^([A-Z]{2})([A-Z]{4,})$")
 _FX_CURRENCIES = (
     "HKD", "KRW", "JPY", "TWD", "CNY", "EUR", "GBP",
     "INR", "CHF", "SEK", "DKK", "CAD", "AUD", "SGD",
 )
+
+
+def _to_float(val: object, default: float = 0.0) -> float:
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str) and val.strip():
+        try:
+            return float(val)
+        except ValueError:
+            return default
+    return default
+
+
+def _to_int(val: object, default: int = 0) -> int:
+    if isinstance(val, bool):
+        return int(val)
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val)
+    if isinstance(val, str) and val.strip():
+        try:
+            return int(float(val))
+        except ValueError:
+            return default
+    return default
 
 
 def rwa_symbols(
@@ -138,7 +179,7 @@ def fetch_bars(
     page: int = 200,
 ) -> list[tuple[int, float, float, float, float, float]]:
     """按 endTime 往回翻,拿到 days 天的已收盘 K 线(升序去重)。"""
-    end = int(time.time() * 1000)
+    end = int(time.time() * MS_PER_SECOND)
     start = end - int(days) * MS_DAY
     got: dict[int, tuple[int, float, float, float, float, float]] = {}
     cursor = end
@@ -175,47 +216,65 @@ class Masks:
         return computed
 
 
+def _calendar_activity_stats(
+    wd_rows: Sequence[tuple[int, float]],
+    masks: Masks,
+    cal: str,
+    wd_sum: float,
+) -> tuple[float, float]:
+    """Compute ``(density_ratio, range_share)`` for ``cal`` in a single pass over ``wd_rows``."""
+    ins: list[float] = []
+    outs: list[float] = []
+    in_sum = 0.0
+    for ts, r in wd_rows:
+        if masks.of(cal, ts + MS_HALF_HOUR):
+            ins.append(r)
+            in_sum += r
+        else:
+            outs.append(r)
+    share = in_sum / wd_sum
+    if len(ins) < _MIN_DENSITY_SAMPLE or len(outs) < _MIN_DENSITY_SAMPLE:
+        return 1.0, share
+    om = statistics.median(outs)
+    density = (statistics.median(ins) / om) if om > 0.0 else 1.0
+    return density, share
+
+
 def features(bars: Sequence[tuple[Any, ...]], masks: Masks) -> dict[str, Any]:
     """DST 感知活动密度特征(range 比 volume 更真实反映价格发现)。"""
     wd_rows: list[tuple[int, float]] = []
-    all_rng: list[float] = []
+    total_rng = 0.0
+    wd_sum = 0.0
     for b in bars:
         ts = int(b[0])
         close = max(float(b[4]), 1e-12)
         rng = max(0.0, float(b[2]) - float(b[3])) / close
-        all_rng.append(rng)
+        total_rng += rng
         if masks.of("weekday_only", ts):
             wd_rows.append((ts, rng))
-    total = sum(all_rng) or 1.0
-    wd_sum = sum(r for _, r in wd_rows) or 1.0
+            wd_sum += rng
+    total = total_rng or 1.0
+    wd_denom = wd_sum or 1.0
 
-    def density_ratio(cal: str) -> float:
-        ins = [r for ts, r in wd_rows if masks.of(cal, ts + MS_HALF_HOUR)]
-        outs = [r for ts, r in wd_rows if not masks.of(cal, ts + MS_HALF_HOUR)]
-        if len(ins) < 10 or len(outs) < 10:
-            return 1.0
-        om = statistics.median(outs)
-        return (statistics.median(ins) / om) if om > 0.0 else 1.0
-
-    def share(cal: str) -> float:
-        return sum(r for ts, r in wd_rows if masks.of(cal, ts + MS_HALF_HOUR)) / wd_sum
+    us_density, rth_share = _calendar_activity_stats(wd_rows, masks, "us_equity", wd_denom)
+    asia_density, asia_share = _calendar_activity_stats(wd_rows, masks, "asia_equity", wd_denom)
 
     brk: list[float] = []
     rest: list[float] = []
     for ts, r in wd_rows:
-        if datetime.fromtimestamp(ts / 1000, ET).hour == CME_MAINT_HOUR_ET:
+        if datetime.fromtimestamp(ts / MS_PER_SECOND, ET).hour == CME_MAINT_HOUR_ET:
             brk.append(r)
         else:
             rest.append(r)
     med = statistics.median(rest) if rest else 0.0
     brk_ratio = (statistics.median(brk) / med) if brk and med > 0.0 else 9.9
     return {
-        "us_density": round(density_ratio("us_equity"), 3),
-        "asia_density": round(density_ratio("asia_equity"), 3),
-        "rth": round(share("us_equity"), 4),
-        "asia": round(share("asia_equity"), 4),
+        "us_density": round(us_density, 3),
+        "asia_density": round(asia_density, 3),
+        "rth": round(rth_share, 4),
+        "asia": round(asia_share, 4),
         "brk": round(brk_ratio, 3),
-        "weekend_share": round((total - wd_sum) / total, 4),
+        "weekend_share": round((total - wd_denom) / total, 4),
         "bars": len(bars),
     }
 
@@ -255,7 +314,8 @@ def _yahoo_chart_meta(
             return None
         res = (r.json().get("chart") or {}).get("result") or []
         return (res[0].get("meta") or None) if res else None
-    except (requests.RequestException, ValueError):
+    except (requests.RequestException, ValueError) as exc:
+        _LOG.debug("Yahoo chart query failed for %s: %s", ticker, exc)
         return None
 
 
@@ -265,16 +325,18 @@ def _yahoo_search(
     count: int = 8,
     timeout: float = 6.0,
 ) -> list[dict[str, Any]]:
+    params: dict[str, str | int] = {"q": query, "quotesCount": count, "newsCount": 0}
     try:
         r = sess.get(
             "https://query2.finance.yahoo.com/v1/finance/search",
-            params={"q": query, "quotesCount": count, "newsCount": 0},
+            params=params,
             timeout=timeout,
         )
         if r.status_code != 200:
             return []
         return list((r.json() or {}).get("quotes") or [])
-    except (requests.RequestException, ValueError):
+    except (requests.RequestException, ValueError) as exc:
+        _LOG.debug("Yahoo search query failed for %r: %s", query, exc)
         return []
 
 
@@ -282,12 +344,12 @@ def fetch_fx_to_usd(timeout: float = 5.0) -> dict[str, float]:
     """获取主要法币兑 USD 即期汇率,用于跨币种股票价格交叉核验。"""
     rates: dict[str, float] = {"USD": 1.0, "USX": 0.01}
     sess = requests.Session()
-    sess.headers["User-Agent"] = "Mozilla/5.0"
+    sess.headers["User-Agent"] = _USER_AGENT
     for ccy in _FX_CURRENCIES:
         meta = _yahoo_chart_meta(sess, f"{ccy}USD=X", timeout=timeout)
         if not meta:
             continue
-        px = float(meta.get("regularMarketPrice") or 0.0)
+        px = _to_float(meta.get("regularMarketPrice"))
         if px > 0.0:
             rates[ccy] = px
     if "GBP" in rates:
@@ -310,7 +372,7 @@ def price_matches_in_quote_ccy(
     """
     if bitget_px <= 0.0:
         return False, _MISS_DIFF, 0.0
-    y_px = float(meta.get("regularMarketPrice") or meta.get("chartPreviousClose") or 0.0)
+    y_px = _to_float(meta.get("regularMarketPrice")) or _to_float(meta.get("chartPreviousClose"))
     if y_px <= 0.0:
         return False, _MISS_DIFF, 0.0
     ccy = str(meta.get("currency") or "USD")
@@ -450,6 +512,104 @@ def _match_from_quotes(
     return None
 
 
+def _match_native_crypto_token(
+    symbol: str,
+    base: str,
+    bitget_px: float,
+    fx_rates: Mapping[str, float],
+    cals: Mapping[str, object],
+    sess: requests.Session,
+) -> dict[str, Any] | None:
+    """Identify native 24x7 tokenized crypto assets (e.g. PAXG-USD) while rejecting wrapper derivatives."""
+    if "crypto" not in cals:
+        return None
+    meta_c = _yahoo_chart_meta(sess, f"{base}-USD")
+    if not meta_c:
+        return None
+    if (
+        str(meta_c.get("exchangeName") or "").upper() != "CCC"
+        or str(meta_c.get("instrumentType") or "").upper() != "CRYPTOCURRENCY"
+        or _is_derivative_wrapper(meta_c)
+    ):
+        return None
+    ok, diff, ref_px = price_matches_in_quote_ccy(
+        symbol,
+        bitget_px,
+        meta_c,
+        fx_rates,
+        tol=_NATIVE_TOKEN_PRICE_TOL,
+    )
+    if not ok:
+        return None
+    return _verified_hit(
+        cal="crypto",
+        reason="yahoo_native_24x7_token",
+        ticker=f"{base}-USD",
+        exchange="CCC",
+        instrument_type="CRYPTOCURRENCY",
+        bitget_px=bitget_px,
+        ref_px=ref_px,
+        diff=diff,
+    )
+
+
+def _collect_search_quotes(sess: requests.Session, base: str) -> list[dict[str, Any]]:
+    """Collect deduplicated Yahoo search quotes for ``base`` (plus split two-letter prefix form)."""
+    search_queries = [base]
+    m_pref = _TWO_LETTER_PREFIX_RE.match(base)
+    if m_pref:
+        search_queries.append(f"{m_pref.group(1)} {m_pref.group(2)}")
+    quotes: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for sq in search_queries:
+        for q in _yahoo_search(sess, sq):
+            key = (str(q.get("symbol") or ""), str(q.get("exchange") or ""))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            quotes.append(q)
+    return quotes
+
+
+def _match_unwrapped_derivatives(
+    symbol: str,
+    base: str,
+    quotes: Sequence[Mapping[str, Any]],
+    bitget_px: float,
+    fx_rates: Mapping[str, float],
+    cals: Mapping[str, object],
+    sess: requests.Session,
+    tol: float,
+) -> dict[str, Any] | None:
+    """Perform second-hop lookup after unwrapping ``(Derivatives)`` / ``GDS`` labels."""
+    unwrapped_names: list[str] = []
+    seen_names: set[str] = set()
+    base_upper = base.upper()
+    for q in quotes:
+        if not _is_derivative_wrapper(q):
+            continue
+        ent = _unwrap_entity_name(str(q.get("shortname") or q.get("longname") or ""))
+        if ent and len(ent) >= 3 and ent.upper() != base_upper and ent not in seen_names:
+            seen_names.add(ent)
+            unwrapped_names.append(ent)
+    for ent in unwrapped_names[:_MAX_UNWRAP_CANDIDATES]:
+        hit = _match_from_quotes(
+            symbol,
+            _yahoo_search(sess, ent),
+            check_name=False,
+            query_key=ent,
+            bitget_px=bitget_px,
+            fx_rates=fx_rates,
+            cals=cals,
+            sess=sess,
+            tol=tol,
+        )
+        if hit is not None:
+            hit["reason"] = f"yahoo_unwrapped_verified:{ent}"
+            return hit
+    return None
+
+
 def resolve_via_yahoo(
     symbol: str,
     spec: Mapping[str, object],
@@ -460,7 +620,7 @@ def resolve_via_yahoo(
     tol: float = 0.08,
 ) -> dict[str, Any] | None:
     """权威交易所元数据 + 价格交叉核验解析。未通过价格核验一律返回 None。"""
-    base = symbol[:-4] if symbol.endswith("USDT") else symbol
+    base = symbol.removesuffix("USDT")
     if base in ISO_METALS and "metal_futures" in cals:
         return {
             "calendar": "metal_futures",
@@ -476,8 +636,8 @@ def resolve_via_yahoo(
     if base.endswith("STOCK") and len(base) > 5:
         bases.append(base[:-5])
     prefer_fut = (
-        float(spec.get("maxLever") or 0.0) >= 50.0
-        or int(spec.get("fundInterval") or 8) == 4
+        _to_float(spec.get("maxLever")) >= _FUTURES_LEVER_HINT
+        or _to_int(spec.get("fundInterval"), 8) == _FUTURES_FUND_INTERVAL_H
     )
     direct_cands = [
         cand
@@ -488,63 +648,114 @@ def resolve_via_yahoo(
     if hit is not None:
         return hit
 
-    # 2b. 检查是否为原生 24×7 代币化加密资产(例 PAXG-USD / XAUT-USD;严格排除 Derivatives/xStock 包装)
-    if "crypto" in cals:
-        meta_c = _yahoo_chart_meta(sess, f"{base}-USD")
-        if (
-            meta_c
-            and str(meta_c.get("exchangeName") or "").upper() == "CCC"
-            and str(meta_c.get("instrumentType") or "").upper() == "CRYPTOCURRENCY"
-            and not _is_derivative_wrapper(meta_c)
-        ):
-            ok, diff, ref_px = price_matches_in_quote_ccy(
-                symbol, bitget_px, meta_c, fx_rates, tol=0.05
-            )
-            if ok:
-                return _verified_hit(
-                    cal="crypto",
-                    reason="yahoo_native_24x7_token",
-                    ticker=f"{base}-USD",
-                    exchange="CCC",
-                    instrument_type="CRYPTOCURRENCY",
-                    bitget_px=bitget_px,
-                    ref_px=ref_px,
-                    diff=diff,
-                )
+    hit = _match_native_crypto_token(symbol, base, bitget_px, fx_rates, cals, sess)
+    if hit is not None:
+        return hit
 
-    # 2c. Yahoo Search + 连写财团双字母前缀分词(如 SKHYNIX -> SK HYNIX) + (Derivatives)/GDS 解包二跳查询
-    search_queries = [base]
-    m_pref = re.match(r"^([A-Z]{2})([A-Z]{4,})$", base)
-    if m_pref:
-        search_queries.append(f"{m_pref.group(1)} {m_pref.group(2)}")
-    quotes: list[dict[str, Any]] = []
-    for sq in search_queries:
-        for q in _yahoo_search(sess, sq):
-            if q not in quotes:
-                quotes.append(q)
+    quotes = _collect_search_quotes(sess, base)
     hit = _match_from_quotes(
-        symbol, quotes, check_name=True, query_key=base,
-        bitget_px=bitget_px, fx_rates=fx_rates, cals=cals, sess=sess, tol=tol,
+        symbol,
+        quotes,
+        check_name=True,
+        query_key=base,
+        bitget_px=bitget_px,
+        fx_rates=fx_rates,
+        cals=cals,
+        sess=sess,
+        tol=tol,
     )
     if hit is not None:
         return hit
 
-    unwrapped_names: list[str] = []
-    for q in quotes:
-        if not _is_derivative_wrapper(q):
-            continue
-        ent = _unwrap_entity_name(str(q.get("shortname") or q.get("longname") or ""))
-        if ent and len(ent) >= 3 and ent.upper() != base.upper() and ent not in unwrapped_names:
-            unwrapped_names.append(ent)
-    for ent in unwrapped_names[:2]:
-        hit2 = _match_from_quotes(
-            symbol, _yahoo_search(sess, ent), check_name=False, query_key=ent,
-            bitget_px=bitget_px, fx_rates=fx_rates, cals=cals, sess=sess, tol=tol,
-        )
-        if hit2 is not None:
-            hit2["reason"] = f"yahoo_unwrapped_verified:{ent}"
-            return hit2
-    return None
+    return _match_unwrapped_derivatives(symbol, base, quotes, bitget_px, fx_rates, cals, sess, tol)
+
+
+class _SessionLearner:
+    """Thread-safe parallel worker coordinating Yahoo metadata verification and OHLC density fallback."""
+
+    def __init__(
+        self,
+        *,
+        cfg: Mapping[str, Any],
+        overrides: Mapping[str, str],
+        specs: Mapping[str, Mapping[str, Any]],
+        tickers: Mapping[str, Mapping[str, Any]],
+        fx_rates: Mapping[str, float],
+        days: int,
+        granularity: str,
+        no_external: bool,
+        total_symbols: int,
+    ) -> None:
+        self.cfg = cfg
+        self.cals: Mapping[str, object] = cfg.get("calendars") or {}
+        self.masks = Masks(cfg)
+        self.overrides = overrides
+        self.specs = specs
+        self.tickers = tickers
+        self.fx_rates = fx_rates
+        self.days = days
+        self.granularity = granularity
+        self.no_external = no_external
+        self.total_symbols = total_symbols
+        self._done = 0
+        self._progress_lock = threading.Lock()
+        self._tls = threading.local()
+
+    def _http_session(self) -> requests.Session:
+        sess: requests.Session | None = getattr(self._tls, "sess", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers["User-Agent"] = _USER_AGENT
+            self._tls.sess = sess
+        return sess
+
+    def _bitget_client(self) -> BitgetLiveClient:
+        client: BitgetLiveClient | None = getattr(self._tls, "bitget", None)
+        if client is None:
+            client = BitgetLiveClient(None)
+            self._tls.bitget = client
+        return client
+
+    def resolve_symbol(self, sym: str) -> tuple[str, dict[str, Any]]:
+        resolved, source = sessions.resolve_calendar(sym, self.cfg, self.overrides, {})
+        if source in ("override", "pattern"):
+            return sym, {"skipped": source, "calendar": resolved, "reason": f"rule_{source}"}
+        sp = self.specs.get(sym) or {}
+        tk = self.tickers.get(sym) or {}
+        bitget_px = _to_float(tk.get("lastPr")) or _to_float(tk.get("markPrice"))
+        if not self.no_external:
+            hit = resolve_via_yahoo(sym, sp, bitget_px, self.fx_rates, self.cals, self._http_session())
+            if hit is not None:
+                return sym, {
+                    **hit,
+                    "fund_interval": sp.get("fundInterval"),
+                    "max_lever": sp.get("maxLever"),
+                }
+        try:
+            bars = fetch_bars(self._bitget_client(), sym, self.days, self.granularity)
+        except (ExchangeError, requests.RequestException, OSError, ValueError) as exc:
+            _LOG.warning("Candle fetch failed for %s (%s): %s", sym, type(exc).__name__, exc)
+            return sym, {
+                "skipped": f"fetch_error:{type(exc).__name__}",
+                "calendar": "weekday_only",
+            }
+        feats = features(bars, self.masks)
+        cal, why = classify(feats)
+        return sym, {
+            "calendar": cal,
+            "reason": why,
+            "fund_interval": sp.get("fundInterval"),
+            "max_lever": sp.get("maxLever"),
+            **feats,
+        }
+
+    def resolve_tracked(self, sym: str) -> tuple[str, dict[str, Any]]:
+        out = self.resolve_symbol(sym)
+        with self._progress_lock:
+            self._done += 1
+            if self._done % _PROGRESS_STEP == 0 or self._done == self.total_symbols:
+                print(f"[learn] resolved {self._done}/{self.total_symbols}", flush=True)
+        return out
 
 
 def _write_assignments(
@@ -566,7 +777,7 @@ def _write_assignments(
 
     payload = {
         "schema": 2,
-        "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "generated_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "method": "price_verified_exchange_taxonomy+dst_density_fallback",
         "params": {
             "days": args.days,
@@ -586,7 +797,7 @@ def _write_assignments(
     print(f"[learn] wrote {out}")
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--symbols", default=None, help="逗号分隔;缺省取全部 isRwa=YES 合约")
     ap.add_argument("--days", type=int, default=21)
@@ -604,96 +815,45 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="不查询外部权威交易所元数据,仅用 K 线密度兜底",
     )
-    args = ap.parse_args(argv)
+    return ap
 
+
+def _print_summary(results: Mapping[str, Mapping[str, Any]]) -> None:
+    counts = Counter(str(r["calendar"]) for r in results.values())
+    summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    print(f"[learn] symbols={len(results)} {summary}")
+    fallback = [s for s, r in results.items() if r["calendar"] == "weekday_only"]
+    if fallback:
+        print(f"[learn] weekday_only={len(fallback)} e.g. {fallback[:10]}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
     cli = BitgetLiveClient(None)
     specs = {str(c["symbol"]): c for c in cli.contracts() if c.get("symbol")}
     tickers = {str(t["symbol"]): t for t in cli.tickers() if t.get("symbol")}
     syms = rwa_symbols(args.symbols, cli, specs=specs)
     cfg = sessions.load_config()
-    cals = cfg.get("calendars") or {}
-    masks = Masks(cfg)
-    overrides = sessions.load_overrides()      # 运维显式覆盖优先,不再重复推断
+    overrides = sessions.load_overrides()  # 运维显式覆盖优先,不再重复推断
     fx_rates = {} if args.no_external else fetch_fx_to_usd()
     if not args.no_external:
         print(f"[learn] fx_rates loaded={len(fx_rates)} symbols={len(syms)}", flush=True)
 
-    tls = threading.local()
-
-    def _http() -> requests.Session:
-        s = getattr(tls, "sess", None)
-        if s is None:
-            s = requests.Session()
-            s.headers["User-Agent"] = "Mozilla/5.0"
-            tls.sess = s
-        return s
-
-    def _bitget() -> BitgetLiveClient:
-        client = getattr(tls, "bitget", None)
-        if client is None:
-            client = BitgetLiveClient(None)
-            tls.bitget = client
-        return client
-
-    def work(sym: str) -> tuple[str, dict[str, Any]]:
-        resolved, source = sessions.resolve_calendar(sym, cfg, overrides, {})
-        if source in ("override", "pattern"):
-            return sym, {"skipped": source, "calendar": resolved, "reason": f"rule_{source}"}
-        sp = specs.get(sym) or {}
-        tk = tickers.get(sym) or {}
-        bitget_px = float(tk.get("lastPr") or tk.get("markPrice") or 0.0)
-        if not args.no_external:
-            hit = resolve_via_yahoo(sym, sp, bitget_px, fx_rates, cals, _http())
-            if hit is not None:
-                return sym, {
-                    **hit,
-                    "fund_interval": sp.get("fundInterval"),
-                    "max_lever": sp.get("maxLever"),
-                }
-        try:
-            bars = fetch_bars(_bitget(), sym, args.days, args.granularity)
-        except Exception as exc:                 # 单标的失败不拖全局
-            return sym, {
-                "skipped": f"fetch_error:{type(exc).__name__}",
-                "calendar": "weekday_only",
-            }
-        feats = features(bars, masks)
-        cal, why = classify(feats)
-        return sym, {
-            "calendar": cal,
-            "reason": why,
-            "fund_interval": sp.get("fundInterval"),
-            "max_lever": sp.get("maxLever"),
-            **feats,
-        }
-
-    done = 0
-    lock = threading.Lock()
-
-    def work_tracked(sym: str) -> tuple[str, dict[str, Any]]:
-        nonlocal done
-        out = work(sym)
-        with lock:
-            done += 1
-            if done % 25 == 0 or done == len(syms):
-                print(f"[learn] resolved {done}/{len(syms)}", flush=True)
-        return out
-
-    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
-        results = dict(ex.map(work_tracked, syms))
-
-    counts: dict[str, int] = {}
-    for r in results.values():
-        counts[r["calendar"]] = counts.get(r["calendar"], 0) + 1
-    print(
-        "[learn] symbols="
-        + str(len(results))
-        + " "
-        + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    learner = _SessionLearner(
+        cfg=cfg,
+        overrides=overrides,
+        specs=specs,
+        tickers=tickers,
+        fx_rates=fx_rates,
+        days=args.days,
+        granularity=args.granularity,
+        no_external=args.no_external,
+        total_symbols=len(syms),
     )
-    fallback = [s for s, r in results.items() if r["calendar"] == "weekday_only"]
-    if fallback:
-        print(f"[learn] weekday_only={len(fallback)} e.g. {fallback[:10]}")
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
+        results = dict(ex.map(learner.resolve_tracked, syms))
+
+    _print_summary(results)
     _write_assignments(Path(args.out), results, args)
     return 0
 

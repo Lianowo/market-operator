@@ -1,8 +1,7 @@
 """资金费率抓取:交易所结算表 → data/raw/funding/{SYM}.csv。
 
-为什么需要:引擎里 `funding_per_8h` 是**常数**(默认 1bp/8h,方向无关、恒为成本)。
-实测该假设与交易所真实结算差 5.4 倍且符号经常相反(见
-reports/live_cost_audit_20261023/FUNDING_REPLAY.md)。要让回放口径可审计,
+为什么需要:引擎里 `funding_per_8h` 是常数(默认 1bp/8h,方向无关、恒为成本),
+与交易所真实结算存在显著偏差且符号经常相反。要让回放口径可审计,
 必须把真实结算表落盘,而不是每次跑都打网络。
 
 两个来源(同一落盘口径,同一回放读取路径):
@@ -31,6 +30,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 import hashlib
+from itertools import pairwise
 import json
 from pathlib import Path
 import sys
@@ -40,12 +40,14 @@ from typing import Any
 import requests
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 
-from market_operator import heartbeat as hb                                # noqa: E402
-from market_operator import paths                                          # noqa: E402
-from market_operator.bitget_live import BitgetLiveClient                   # noqa: E402
-from market_operator.timeframes import MS_PER_DAY, MS_PER_HOUR             # noqa: E402
+from market_operator import heartbeat as hb
+from market_operator import paths
+from market_operator.bitget_live import BitgetLiveClient
+from market_operator.exceptions import ExchangeError
+from market_operator.timeframes import MS_PER_DAY, MS_PER_HOUR, MS_PER_SECOND
 
 DATA_DIR = paths.data_dir()
 RAW_DIR = DATA_DIR / "raw"
@@ -53,10 +55,10 @@ MANIFEST_PATH = DATA_DIR / "manifest.json"
 FAPI = "https://fapi.binance.com/fapi/v1/fundingRate"
 BITGET_FUNDING = "https://api.bitget.com/api/v2/mix/market/history-fund-rate"
 PRODUCT_TYPE = "USDT-FUTURES"
-LIVE_CONFIG = ROOT / "config" / "dual_core.json"
+LIVE_CONFIG = ROOT / "config" / "zc_core.json"
 
 PAGE_LIMIT = 1000
-BITGET_PAGE_LIMIT = 100          # 交易所上限:pageSize 最大 100(实测)
+BITGET_PAGE_LIMIT = 100  # 交易所上限: pageSize 最大 100(实测)
 BITGET_MAX_PAGES = 400
 SOURCES = ("binance", "bitget")
 SLEEP_S = 0.15
@@ -80,11 +82,11 @@ def _get_json_with_retry(
             resp = requests.get(url, params=dict(params), timeout=timeout)
             resp.raise_for_status()
             return resp.json()
-        except (requests.RequestException, ValueError):
+        except (requests.RequestException, ValueError) as exc:
             if attempt == retries - 1:
-                raise
+                raise ExchangeError(f"GET {url} failed after {retries} attempts: {exc}") from exc
             time.sleep(RETRY_BACKOFF_S * (attempt + 1))
-    raise RuntimeError("unreachable retry loop")
+    raise ExchangeError(f"GET {url} failed with retries={retries}")
 
 
 def frame_span(symbol: str, tf: str = "1h") -> tuple[int, int]:
@@ -166,7 +168,7 @@ def fetch_funding_bitget(
             },
         )
         if str(body.get("code") or "") not in ("", "00000"):
-            raise RuntimeError(f"bitget {body.get('code')} {body.get('msg')}")
+            raise ExchangeError(f"bitget {body.get('code')} {body.get('msg')}")
         rows = body.get("data") or []
         if not rows:
             break
@@ -180,11 +182,11 @@ def fetch_funding_bitget(
 
 
 def rwa_universe(min_volume: float | None = None) -> list[str]:
-    """按 dual_core.json 的 RWA 成交额门槛,返回当前在宇宙里的 RWA 合约(公开接口)。"""
+    """按 zc_core.json 的 RWA 成交额门槛,返回当前在宇宙里的 RWA 合约(公开接口)。"""
     if min_volume is None:
         try:
-            uni = json.loads(LIVE_CONFIG.read_text(encoding="utf-8")).get("universe") or {}
-            min_volume = float(uni.get("rwa_min_usdt_volume_24h", (uni.get("rwa") or {}).get("min_usdt_volume_24h", 0.0)) or 0.0)
+            qual = json.loads(LIVE_CONFIG.read_text(encoding="utf-8")).get("quality") or {}
+            min_volume = float(qual.get("min_usdt_volume_24h_rwa", DEFAULT_RWA_MIN_VOL) or DEFAULT_RWA_MIN_VOL)
         except (OSError, ValueError):
             min_volume = DEFAULT_RWA_MIN_VOL
     client = BitgetLiveClient(None, product_type=PRODUCT_TYPE)
@@ -213,12 +215,12 @@ def existing_series(path: Path) -> list[tuple[int, float]]:
 def validate(series: Sequence[tuple[int, float]]) -> list[str]:
     """连续性检查:升序、无重复、间隔为整小时(交易所偶发 4h/8h/1h 结算)。"""
     issues: list[str] = []
-    for i in range(1, len(series)):
-        gap = series[i][0] - series[i - 1][0]
+    for prev_row, cur_row in pairwise(series):
+        gap = cur_row[0] - prev_row[0]
         if gap <= 0:
-            issues.append(f"non-monotonic at {series[i][0]}")
+            issues.append(f"non-monotonic at {cur_row[0]}")
         elif gap % MS_PER_HOUR:
-            issues.append(f"sub-hour gap {gap}ms at {series[i][0]}")
+            issues.append(f"sub-hour gap {gap}ms at {cur_row[0]}")
     return issues
 
 
@@ -236,7 +238,7 @@ def write_symbol(
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     try:
         rel = path.resolve().relative_to(ROOT).as_posix()
-    except ValueError:                                   # out 目录在仓库之外
+    except ValueError:  # out 目录在仓库之外
         rel = path.as_posix()
     src = (
         "binance_fapi/fapi/v1/fundingRate"
@@ -291,7 +293,7 @@ def _window(symbol: str, args: argparse.Namespace) -> tuple[int, int]:
                 f"{RAW_DIR / (symbol + '_1h.csv')} 不存在:请给 --start-ts/--end-ts "
                 "或 --days 指定窗口(拉 RWA 标的时通常没有本地 1h 帧)"
             ) from None
-        hi = int(time.time() * 1000)
+        hi = int(time.time() * MS_PER_SECOND)
         lo = hi - int(args.days) * MS_DAY
     start = int(args.start_ts) if have_start else lo - FRAME_PAD_DAYS * MS_DAY
     end = int(args.end_ts) if have_end else hi + FRAME_PAD_DAYS * MS_DAY
@@ -327,14 +329,11 @@ def _sync_symbol(
     rec["window"] = {"start": start, "end": end}
     rec["issues"] = issues
     pos = sum(1 for _, r in series if r > 0) / max(len(series), 1)
-    gaps = sorted({
-        (series[i][0] - series[i - 1][0]) // MS_PER_HOUR
-        for i in range(1, len(series))
-    })
+    gaps = sorted({(cur[0] - prev_r[0]) // MS_PER_HOUR for prev_r, cur in pairwise(series)})
     print(
         f"[{symbol}] rows={len(series)} "
-        f"{time.strftime('%Y-%m-%d', time.gmtime(series[0][0] / 1000))}.."
-        f"{time.strftime('%Y-%m-%d', time.gmtime(series[-1][0] / 1000))} "
+        f"{time.strftime('%Y-%m-%d', time.gmtime(series[0][0] / MS_PER_SECOND))}.."
+        f"{time.strftime('%Y-%m-%d', time.gmtime(series[-1][0] / MS_PER_SECOND))} "
         f"interval_h={gaps} pos_share={pos:.1%} issues={len(issues)}"
     )
     for msg in issues[:3]:
@@ -342,7 +341,7 @@ def _sync_symbol(
     return rec
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--symbols", default="BTCUSDT,ETHUSDT,SOLUSDT,DOGEUSDT")
     ap.add_argument("--source", choices=SOURCES, default="binance")
@@ -350,13 +349,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument(
         "--all-rwa",
         action="store_true",
-        help="从公开接口取当前宇宙内的 RWA 合约(按 live.json 成交额门槛)",
+        help="从公开接口取当前宇宙内的 RWA 合约(按 config/zc_core.json 成交额门槛)",
     )
     ap.add_argument(
         "--min-volume",
         type=float,
         default=None,
-        help="配合 --all-rwa 的 24h USDT 名义量门槛;缺省读 config/live.json",
+        help="配合 --all-rwa 的 24h USDT 名义量门槛;缺省读 config/zc_core.json",
     )
     ap.add_argument(
         "--incremental",
@@ -373,8 +372,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     ap.add_argument("--out", default=str(RAW_DIR / "funding"))
     ap.add_argument("--no-manifest", action="store_true")
-    args = ap.parse_args(argv)
+    return ap
 
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
     out_dir = Path(args.out).resolve()
     records: dict[str, dict[str, Any]] = {}
     syms = (

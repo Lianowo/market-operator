@@ -10,22 +10,30 @@ import argparse
 import gzip
 import json
 import os
+from pathlib import Path
 import sys
 import time
-from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-import storage_gc as sg                                          # noqa: E402
+import storage_gc as sg
 
 
 def _args(**kw):
-    base = dict(log_days=14.0, log_max_days=180.0, log_max_mb=32,
-                backup_days=7.0, cold_mb=8, cold_days=30.0,
-                candle_stale_days=14.0, archive_max_days=365.0,
-                gzip_candles=False,
-                dedupe_gz=True, compress_cold=False)
+    base = {
+        "log_days": 14.0,
+        "log_max_days": 180.0,
+        "log_max_mb": 32,
+        "backup_days": 7.0,
+        "cold_mb": 8,
+        "cold_days": 30.0,
+        "candle_stale_days": 14.0,
+        "archive_max_days": 365.0,
+        "gzip_candles": False,
+        "dedupe_gz": True,
+        "compress_cold": False,
+    }
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -72,7 +80,9 @@ def test_gzip_keep_is_lossless_and_restorable(tmp_path, monkeypatch):
     assert ok, msg
     assert not orig.exists()
     gz = orig.with_name(orig.name + ".gz")
-    assert gz.exists() and gzip.open(gz, "rb").read() == data
+    assert gz.exists()
+    with gzip.open(gz, "rb") as fh:
+        assert fh.read() == data
     rec = json.loads(sg.MANIFEST.read_text(encoding="utf-8").strip())
     assert rec["orig"] == "reports/big.csv" and rec["size"] == len(data)
 

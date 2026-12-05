@@ -3,26 +3,26 @@
 设计原则(与"信息量不降、密度提升"对齐):
 ① **只自动清理可再生产物**(日志、备份副本、`__pycache__`、`.pytest_cache`、
    临时文件、已有 `.gz` 孪生体的原文件)。源数据(`data/raw`)、配置、正在被
-   runner 使用的热档(`runtime/live/*.json`)、研究冻结产物一律不动;
+   runner 使用的热档(`runtime/zc/*.json`、`runtime/zc_paper/*.json`)、研究冻结产物一律不动;
 ② 大文件压缩是**可逆**的:写 `reports/_storage_manifest.jsonl`(原名/大小/
    sha256/mtime),`--restore` 可原样还原;压缩后立即校验解压尺寸,不一致即放弃;
 ③ **删字节不删信息**:控制台日志超限时先整份 gzip 归档(`logs/*.log.gz`)再截断,
    归档校验通过才截断;审计 JSONL 只做"明文 → .gz",`.gz` 默认**永不删除**
    (`--log-max-days 0`),一年审计日志压缩后通常只有几十 MB;
-④ 被代码引用或 git 跟踪的文件不压缩(避免打断 `tools/replay_acceptance.py`
-   这类读固定路径的闸门,也避免冻结证据变成巨大的 git 变更);
-⑤ 预算默认 35GB(软 30GB),超出即非零退出;`--enforce` 供看护进程每日调用。
+④ 被代码引用或 git 跟踪的文件不压缩(避免打断读取固定路径的验证闸门,也避免冻结
+   证据变成巨大的 git 变更);
+⑤ 预算默认 35GB(软 30GB),超出即非零退出;`--enforce` 供定时任务每日调用。
 
 运行期目录(数据/日志/runtime/报告)经 `market_operator.paths` 解析:legacy 布局
 下仍是仓库根旧目录(与修前逐字相同),portable 布局下是 `<repo>/var/...`(或
 `MARKET_OPERATOR_DATA_ROOT`)。白名单、热档判据、manifest 里存的都是**逻辑相对
-路径**(`logs/x.log`、`runtime/live/state.json`),两种布局写法一致,`--restore`
+路径**(`logs/x.log`、`runtime/dual/state.json`),两种布局写法一致,`--restore`
 因此可以跨布局还原。
 
 用法:
     python scripts/storage_gc.py                    # 只读盘点 + 计划 + 增长预测
     python scripts/storage_gc.py --apply            # 执行安全清理
-    python scripts/storage_gc.py --enforce           # 执行 + 预算闸门(看护每日调用)
+    python scripts/storage_gc.py --enforce          # 执行 + 预算闸门(定时任务每日调用)
     python scripts/storage_gc.py --apply --compress-cold   # 另压冷研究产物
     python scripts/storage_gc.py --restore          # 按 manifest 还原
 """
@@ -31,10 +31,11 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import gzip
+from itertools import chain
 import json
+import logging
 from pathlib import Path
 import shutil
 import subprocess
@@ -43,9 +44,12 @@ import time
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 
-from market_operator import paths                                        # noqa: E402
+from market_operator import paths
+
+_LOG = logging.getLogger(__name__)
 
 IO_CHUNK_BYTES = 1 << 20
 BIG_FILE_THRESHOLD = 8 << 20
@@ -58,6 +62,9 @@ TMP_STALE_HOURS = 24.0
 GZIP_LEVEL = 6
 
 CONSOLE_LOG_NAMES = (
+    "runner.log",
+    "runner_stdout.log",
+    "runner_stderr.log",
     "live_stdout.log",
     "live_stderr.log",
     "tg_bot_stdout.log",
@@ -68,7 +75,15 @@ CONSOLE_LOG_NAMES = (
 )
 
 # 热档白名单:runner 正在读写,任何"压缩/截断/删除"都会让它读到半截数据
-HOT_FILES = (
+HOT_FILES = frozenset({
+    "runtime/zc/state.json",
+    "runtime/zc/heartbeat.json",
+    "runtime/zc/runner.lock",
+    "runtime/zc/supervisor.lock",
+    "runtime/zc_paper/state.json",
+    "runtime/zc_paper/heartbeat.json",
+    "runtime/zc_paper/runner.lock",
+    "runtime/zc_paper/supervisor.lock",
     "runtime/live/state.json",
     "runtime/live/campaigns.json",
     "runtime/live/heartbeat.json",
@@ -76,7 +91,7 @@ HOT_FILES = (
     "runtime/live/live_runner.lock",
     "runtime/live/runner.lock",
     "runtime/live/supervisor.lock",
-)
+})
 OPS_PREFIXES = ("logs/", "runtime/", "data/")
 
 
@@ -86,9 +101,11 @@ def _ops_root() -> Path:
     测试会把 `ROOT` 指到临时目录,而 `paths.app_home()` 仍指向真实仓库 ——
     只有两者一致才采纳布局,否则按 legacy 处理(临时目录里的语义一目了然)。
     """
-    with suppress(OSError, ValueError):
+    try:
         if ROOT.resolve() == paths.app_home():
             return paths.store_root() if paths.is_portable() else ROOT
+    except (OSError, ValueError) as exc:
+        _LOG.debug("_ops_root resolve fallback: %s", exc)
     return ROOT
 
 
@@ -143,12 +160,7 @@ def human(n: float) -> str:
 
 
 def dir_size(path: Path) -> tuple[int, int]:
-    total, count = 0, 0
-    for p in path.rglob("*"):
-        if p.is_file():
-            total += p.stat().st_size
-            count += 1
-    return total, count
+    return paths.dir_size(path)
 
 
 _CODE_TEXT_CACHE: dict[Path, str] = {}
@@ -173,7 +185,8 @@ def _code_text() -> str:
         for f in _code_files():
             try:
                 parts.append(f.read_text(encoding="utf-8", errors="ignore"))
-            except OSError:
+            except OSError as exc:
+                _LOG.debug("Skipping unreadable source file %s: %s", f, exc)
                 continue
         cached = "\n".join(parts)
         _CODE_TEXT_CACHE[key] = cached
@@ -195,7 +208,8 @@ def _referenced_in_code(
         try:
             if name in f.read_text(encoding="utf-8", errors="ignore"):
                 return True
-        except OSError:
+        except OSError as exc:
+            _LOG.debug("Skipping unreadable source file %s: %s", f, exc)
             continue
     return False
 
@@ -217,9 +231,11 @@ def _tracked_files() -> set[str]:
             capture_output=True,
             text=True,
             timeout=60,
+            check=False,
         )
         cached = {p for p in (out.stdout or "").split("\0") if p}
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        _LOG.debug("git ls-files unavailable for %s: %s", ROOT, exc)
         cached = set()
     _TRACKED_CACHE[key] = cached
     return cached
@@ -281,17 +297,26 @@ def inventory() -> dict[str, tuple[int, int]]:
     out: dict[str, tuple[int, int]] = {}
     store = _ops_root()
     seen_store = store == ROOT
+    store_resolved: Path | None = None
+    if not seen_store:
+        try:
+            store_resolved = store.resolve()
+        except OSError as exc:
+            _LOG.debug("Failed to resolve store path %s: %s", store, exc)
     for entry in sorted(ROOT.iterdir()):
-        with suppress(OSError):
-            if not seen_store and entry.resolve() == store.resolve():
-                out.update(_split_store(entry))
-                seen_store = True
-                continue
+        if not seen_store and store_resolved is not None:
+            try:
+                if entry.resolve() == store_resolved:
+                    out.update(_split_store(entry))
+                    seen_store = True
+                    continue
+            except OSError as exc:
+                _LOG.debug("Failed to resolve entry %s: %s", entry, exc)
         if entry.is_dir():
             out[entry.name] = dir_size(entry)
         elif entry.is_file():
             out[entry.name] = (entry.stat().st_size, 1)
-    if not seen_store and store.exists():           # 数据根在仓库外
+    if not seen_store and store.exists():  # 数据根在仓库外
         out.update(_split_store(store))
     return out
 
@@ -304,7 +329,8 @@ def _collect_large_files(threshold: int = BIG_FILE_THRESHOLD) -> list[tuple[int,
                 continue
             try:
                 size = p.stat().st_size
-            except OSError:
+            except OSError as exc:
+                _LOG.debug("Skipping vanished file %s: %s", p, exc)
                 continue
             if size >= threshold:
                 big.append((size, p))
@@ -349,14 +375,16 @@ def is_hot(rel: str) -> bool:
     return rel in HOT_FILES or rel.endswith(".lock")
 
 
-def growth_stats(days: float = 7.0) -> dict[str, Any]:
+def growth_stats(
+    days: float = 7.0,
+    *,
+    inv: Mapping[str, tuple[int, int]] | None = None,
+) -> dict[str, Any]:
     """近 N 天的写入速率(按顶层目录),用于"这条曲线还能跑多久"的预测。
 
-    口径:`mtime` 落在窗口内的文件大小求和 / 窗口天数。不复用 `inventory()`
-    (那是总量,不是速率)。窗口内被 GC 压掉的字节不再计入 —— 预测因此偏保守。
-
-    预测只用**运维目录**(`logs/` `runtime/` `data/`)的速率:研究报告
-    (`reports/`)是一次性产物,混进来会把"实盘还能跑多久"估得离谱。
+    口径:`mtime` 落在窗口内的文件大小求和 / 窗口天数。窗口内被 GC 压掉的字节
+    不再计入 —— 预测因此偏保守。预测只用运维目录(`logs/` `runtime/` `data/`)的速率:
+    研究报告(`reports/`)是一次性产物,混进来会把"实盘还能跑多久"估得离谱。
     """
     now = time.time()
     span = max(1.0, days)
@@ -369,11 +397,12 @@ def growth_stats(days: float = 7.0) -> dict[str, Any]:
                 continue
             try:
                 st = p.stat()
-            except OSError:
+            except OSError as exc:
+                _LOG.debug("Skipping vanished file during growth scan %s: %s", p, exc)
                 continue
             if st.st_mtime < horizon:
                 continue
-            rel = op_rel(p)                     # 逻辑相对路径(portable 下不含 var/)
+            rel = op_rel(p)  # 逻辑相对路径(portable 下不含 var/)
             parts = rel.split("/")
             key = "/".join(parts[:2]) if len(parts) > 1 else parts[0]
             slot = per.setdefault(key, {"bytes": 0, "files": 0})
@@ -382,8 +411,8 @@ def growth_stats(days: float = 7.0) -> dict[str, Any]:
             total += st.st_size
             if rel.startswith(OPS_PREFIXES):
                 ops_total += st.st_size
-    inv = inventory()
-    size_gb = sum(v[0] for v in inv.values()) / BYTES_PER_GB
+    resolved_inv = inv if inv is not None else inventory()
+    size_gb = sum(v[0] for v in resolved_inv.values()) / BYTES_PER_GB
     ops_rate = ops_total / span
     return {
         "days": days,
@@ -424,9 +453,7 @@ def archive_and_truncate(path: Path, keep_bytes: int, dry: bool) -> tuple[bool, 
         return False, f"{path.name} 无需处理"
     if dry:
         return True, f"[dry] {path.name} {human(size)} → 归档 + 尾部 {human(keep_bytes)}"
-    gz = path.with_name(
-        f"{path.stem}_{time.strftime('%Y%m%d_%H%M%S')}{path.suffix}.gz"
-    )
+    gz = path.with_name(f"{path.stem}_{time.strftime('%Y%m%d_%H%M%S')}{path.suffix}.gz")
     try:
         with path.open("rb") as src, gzip.open(gz, "wb", compresslevel=GZIP_LEVEL) as dst:
             shutil.copyfileobj(src, dst, IO_CHUNK_BYTES)
@@ -480,7 +507,7 @@ def gzip_keep(
         if manifest:
             with MANIFEST.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({
-                    "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "ts": datetime.now(UTC).isoformat(timespec="seconds"),
                     "orig": op_rel(path),
                     "size": before,
                     "sha256": _sha256(path),
@@ -559,7 +586,7 @@ def _clean_backups(
             if not dry:
                 z.unlink()
             acts.append(f"✔ 删除过期备份归档 {z.name}")
-    backup_dirs = sorted(rt_dir.glob("**/*_backup_*")) + sorted(rt_dir.glob("**/_pre_*"))
+    backup_dirs = [*sorted(rt_dir.glob("**/*_backup_*")), *sorted(rt_dir.glob("**/_pre_*"))]
     for d in backup_dirs:
         if not d.is_dir() or is_hot(op_rel(d)):
             continue
@@ -596,7 +623,8 @@ def _clean_caches_and_tmps(rt_dir: Path, now: float, dry: bool) -> list[str]:
     for p in rt_dir.glob("**/*.tmp"):
         try:
             age_h = (now - p.stat().st_mtime) / SECONDS_PER_HOUR
-        except OSError:
+        except OSError as exc:
+            _LOG.debug("Skipping vanished temp file %s: %s", p, exc)
             continue
         if age_h < TMP_STALE_HOURS:
             continue
@@ -609,8 +637,8 @@ def _clean_caches_and_tmps(rt_dir: Path, now: float, dry: bool) -> list[str]:
 def _dedupe_gz_twins(dry: bool) -> list[str]:
     acts: list[str] = []
     tracked = _tracked_files()
-    cand = list(op("reports").rglob("*")) + list(op("data").rglob("*"))
-    for p in cand:
+    candidates = chain(op("reports").rglob("*"), op("data").rglob("*"))
+    for p in candidates:
         if not p.is_file() or p.suffix == ".gz":
             continue
         size = p.stat().st_size
@@ -657,23 +685,19 @@ def _compress_cold_reports(
 
 
 def _active_candle_grans() -> set[str]:
-    """从 config/dual_core.json 推导当前运行期使用的 K 线缓存粒度集合(如 {'1H', '2H', '4H'})。"""
-    cfg_p = ROOT / "config" / "dual_core.json"
+    """从 config/zc_core.json 推导当前运行期使用的 K 线缓存粒度集合(如 {'1D', '4H', '1H'})。"""
+    cfg_p = ROOT / "config" / "zc_core.json"
     if not cfg_p.exists():
         return set()
     try:
-        ex = (json.loads(cfg_p.read_text(encoding="utf-8")) or {}).get("execution") or {}
+        streams = (json.loads(cfg_p.read_text(encoding="utf-8")) or {}).get("streams") or {}
     except (OSError, ValueError):
         return set()
-    keys = (
-        "crypto_granularity",
-        "elastic_crypto_granularity",
-        "elastic_slow_crypto_granularity",
-        "rwa_granularity",
-        "rwa_continuous_granularity",
-        "elastic_slow_rwa_granularity",
-    )
-    return {str(ex[k]).strip().upper() for k in keys if ex.get(k)}
+    return {
+        str(row["timeframe"]).strip().upper()
+        for row in streams.values()
+        if isinstance(row, Mapping) and row.get("enabled") and row.get("timeframe")
+    }
 
 
 def _clean_candles(
@@ -700,7 +724,7 @@ def _clean_candles(
         except (OSError, ValueError):
             live_syms = set()
     active_grans = _active_candle_grans()
-    for p in sorted(list(candles.glob("*.json.gz")) + list(candles.glob("*.json"))):
+    for p in sorted([*candles.glob("*.json.gz"), *candles.glob("*.json")]):
         stem = p.name[:-8] if p.name.endswith(".json.gz") else p.name[:-5]
         sym, _, gran_raw = stem.rpartition("_")
         if not sym:
@@ -759,7 +783,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--enforce",
         action="store_true",
-        help="执行安全清理 + 增长预测 + 预算闸门(看护每日调用)",
+        help="执行安全清理 + 增长预测 + 预算闸门(定时任务每日调用)",
     )
     ap.add_argument(
         "--growth-days",
@@ -833,7 +857,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     enforce = args.enforce
     inv = inventory()
     gb_before = print_report(inv, args.budget_gb, args.soft_gb)
-    stats = growth_stats(args.growth_days)
+    stats = growth_stats(args.growth_days, inv=inv)
     print_growth(stats, args.budget_gb)
     _write_growth_report(stats, inv, args.budget_gb, args.soft_gb, gb_before)
     if not (args.apply or args.dry_run or enforce):
@@ -868,7 +892,7 @@ def _write_growth_report(
 ) -> None:
     """把这次盘点的结论落成 JSON(给看护/人看曲线,不必重跑扫描)。"""
     doc = {
-        "ts_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "ts_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "size_gb": round(gb, 3),
         "budget_gb": budget_gb,
         "soft_gb": soft_gb,

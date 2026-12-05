@@ -4,8 +4,8 @@ Opt-in to preserve frozen v4 research results. This caps theoretical stop
 loss from current marked equity, not guaranteed fills through a gap.
 """
 import pytest
-from market_operator.broker import Broker, ContractSpec
-from market_operator.broker import OrderKind, OrderIntent
+
+from market_operator.broker import Broker, ContractSpec, OrderIntent, OrderKind
 
 T0 = 1_700_000_000_000
 H = 3_600_000

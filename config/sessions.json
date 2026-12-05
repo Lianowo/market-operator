@@ -18,17 +18,7 @@
       "holiday_rules": "us_equity",
       "early_close_time": "13:00",
       "windows": [
-        {
-          "weekdays": [
-            1,
-            2,
-            3,
-            4,
-            5
-          ],
-          "open": "09:30",
-          "close": "16:00"
-        }
+        { "weekdays": [1, 2, 3, 4, 5], "open": "09:30", "close": "16:00" }
       ],
       "note": "美股现货核心时段 09:30-16:00 ET。假日与 13:00 ET 半日市由规则推导(NYSE/Nasdaq 规则族),夏令时由 IANA 时区自动处理(收盘 21:00 UTC 冬 / 20:00 UTC 夏)。"
     },
@@ -36,95 +26,35 @@
       "tz": "America/New_York",
       "holiday_rules": "none",
       "early_close_time": "13:00",
-      "daily_session": {
-        "start_weekdays": [
-          7,
-          1,
-          2,
-          3,
-          4
-        ],
-        "open": "18:00",
-        "close": "17:00"
-      },
+      "daily_session": { "start_weekdays": [7, 1, 2, 3, 4], "open": "18:00", "close": "17:00" },
       "note": "CME Globex 骨架:周日 18:00 ET 开 → 周五 17:00 ET 收,每日 17:00-18:00 ET 维护休市。只有骨架与维护窗口在这里;具体品种的假日/提早收盘属于运行数据,写 data/calendars/overrides.json。"
     },
     "metal_futures": {
       "tz": "America/New_York",
       "holiday_rules": "none",
       "early_close_time": "13:00",
-      "daily_session": {
-        "start_weekdays": [
-          7,
-          1,
-          2,
-          3,
-          4
-        ],
-        "open": "18:00",
-        "close": "17:00"
-      },
+      "daily_session": { "start_weekdays": [7, 1, 2, 3, 4], "open": "18:00", "close": "17:00" },
       "note": "COMEX/NYMEX 贵金属与铜:Globex 骨架 + 每日 17:00-18:00 ET 休市。"
     },
     "energy_futures": {
       "tz": "America/New_York",
       "holiday_rules": "none",
       "early_close_time": "13:00",
-      "daily_session": {
-        "start_weekdays": [
-          7,
-          1,
-          2,
-          3,
-          4
-        ],
-        "open": "18:00",
-        "close": "17:00"
-      },
+      "daily_session": { "start_weekdays": [7, 1, 2, 3, 4], "open": "18:00", "close": "17:00" },
       "note": "NYMEX 原油/布油/天然气:Globex 骨架 + 每日 17:00-18:00 ET 休市。"
     },
     "fx": {
       "tz": "America/New_York",
       "holiday_rules": "none",
-      "daily_session": {
-        "start_weekdays": [
-          7,
-          1,
-          2,
-          3,
-          4
-        ],
-        "open": "17:00",
-        "close": "17:00"
-      },
+      "daily_session": { "start_weekdays": [7, 1, 2, 3, 4], "open": "17:00", "close": "17:00" },
       "note": "即期外汇:周日 17:00 ET 开 → 周五 17:00 ET 收,无日内休市。"
     },
     "hk_equity": {
       "tz": "Asia/Hong_Kong",
       "holiday_rules": "none",
       "windows": [
-        {
-          "weekdays": [
-            1,
-            2,
-            3,
-            4,
-            5
-          ],
-          "open": "09:30",
-          "close": "12:00"
-        },
-        {
-          "weekdays": [
-            1,
-            2,
-            3,
-            4,
-            5
-          ],
-          "open": "13:00",
-          "close": "16:00"
-        }
+        { "weekdays": [1, 2, 3, 4, 5], "open": "09:30", "close": "12:00" },
+        { "weekdays": [1, 2, 3, 4, 5], "open": "13:00", "close": "16:00" }
       ],
       "note": "港交所现货 09:30-12:00 / 13:00-16:00 HKT。本地假日不在代码里:需要时写 overrides.closed。"
     },
@@ -132,28 +62,8 @@
       "tz": "Asia/Tokyo",
       "holiday_rules": "none",
       "windows": [
-        {
-          "weekdays": [
-            1,
-            2,
-            3,
-            4,
-            5
-          ],
-          "open": "09:00",
-          "close": "11:30"
-        },
-        {
-          "weekdays": [
-            1,
-            2,
-            3,
-            4,
-            5
-          ],
-          "open": "12:30",
-          "close": "15:30"
-        }
+        { "weekdays": [1, 2, 3, 4, 5], "open": "09:00", "close": "11:30" },
+        { "weekdays": [1, 2, 3, 4, 5], "open": "12:30", "close": "15:30" }
       ],
       "note": "东证现货 09:00-11:30 / 12:30-15:30 JST(2024-11 起收盘延长至 15:30)。"
     },
@@ -161,17 +71,7 @@
       "tz": "Asia/Seoul",
       "holiday_rules": "none",
       "windows": [
-        {
-          "weekdays": [
-            1,
-            2,
-            3,
-            4,
-            5
-          ],
-          "open": "09:00",
-          "close": "15:30"
-        }
+        { "weekdays": [1, 2, 3, 4, 5], "open": "09:00", "close": "15:30" }
       ],
       "note": "韩国交易所现货 09:00-15:30 KST(无午休)。"
     },
@@ -179,17 +79,7 @@
       "tz": "Asia/Taipei",
       "holiday_rules": "none",
       "windows": [
-        {
-          "weekdays": [
-            1,
-            2,
-            3,
-            4,
-            5
-          ],
-          "open": "09:00",
-          "close": "13:30"
-        }
+        { "weekdays": [1, 2, 3, 4, 5], "open": "09:00", "close": "13:30" }
       ],
       "note": "台交所现货 09:00-13:30 CST(无午休)。"
     },
@@ -197,17 +87,7 @@
       "tz": "Asia/Kolkata",
       "holiday_rules": "none",
       "windows": [
-        {
-          "weekdays": [
-            1,
-            2,
-            3,
-            4,
-            5
-          ],
-          "open": "09:15",
-          "close": "15:30"
-        }
+        { "weekdays": [1, 2, 3, 4, 5], "open": "09:15", "close": "15:30" }
       ],
       "note": "印度 NSE/BSE 现货 09:15-15:30 IST。"
     },
@@ -215,17 +95,7 @@
       "tz": "UTC",
       "holiday_rules": "none",
       "windows": [
-        {
-          "weekdays": [
-            1,
-            2,
-            3,
-            4,
-            5
-          ],
-          "open": "00:00",
-          "close": "10:00"
-        }
+        { "weekdays": [1, 2, 3, 4, 5], "open": "00:00", "close": "10:00" }
       ],
       "note": "亚洲现货的粗口径(港/日/韩/台/印的共同交易区):工作日 00:00-10:00 UTC。由 scripts/learn_sessions.py 在测到亚洲时段活动显著集中时自动分配;要更细的港/日/韩/台/印窗口时再用运维覆盖。"
     },
@@ -238,28 +108,8 @@
       "tz": "Asia/Shanghai",
       "holiday_rules": "none",
       "windows": [
-        {
-          "weekdays": [
-            1,
-            2,
-            3,
-            4,
-            5
-          ],
-          "open": "09:30",
-          "close": "11:30"
-        },
-        {
-          "weekdays": [
-            1,
-            2,
-            3,
-            4,
-            5
-          ],
-          "open": "13:00",
-          "close": "15:00"
-        }
+        { "weekdays": [1, 2, 3, 4, 5], "open": "09:30", "close": "11:30" },
+        { "weekdays": [1, 2, 3, 4, 5], "open": "13:00", "close": "15:00" }
       ],
       "note": "沪深 A 股现货 09:30-11:30 / 13:00-15:00 CST。"
     },
@@ -267,17 +117,7 @@
       "tz": "Europe/Berlin",
       "holiday_rules": "none",
       "windows": [
-        {
-          "weekdays": [
-            1,
-            2,
-            3,
-            4,
-            5
-          ],
-          "open": "09:00",
-          "close": "17:30"
-        }
+        { "weekdays": [1, 2, 3, 4, 5], "open": "09:00", "close": "17:30" }
       ],
       "note": "欧洲核心股市现货(XETRA/Euronext 等)09:00-17:30 CET/CEST。"
     },

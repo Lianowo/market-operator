@@ -11,13 +11,14 @@ from __future__ import annotations
 import pytest
 
 from market_operator.broker import (
-    ContractSpec,
     Broker,
+    ContractSpec,
+    OrderIntent,
+    OrderKind,
     RestingLimitOrder,
-    floor_step,
     fetch_contract_specs,
+    floor_step,
 )
-from market_operator.broker import OrderIntent, OrderKind
 
 H = 3_600_000
 T0 = 1_700_000_000_000
@@ -29,8 +30,13 @@ def _spec(step=0.01, place=2, size_min=0.01, min_usdt=5.0) -> ContractSpec:
 
 
 def _broker(equity=300.0, cost_multiplier=1.0, spec=None, **kw) -> Broker:
-    cfg = dict(risk_frac=0.0075, leverage_cap=5.0, taker_fee=0.0006,
-               slippage_per_side=0.0002, funding_per_8h=0.0001)
+    cfg = {
+        "risk_frac": 0.0075,
+        "leverage_cap": 5.0,
+        "taker_fee": 0.0006,
+        "slippage_per_side": 0.0002,
+        "funding_per_8h": 0.0001,
+    }
     cfg.update(kw)
     return Broker(equity, contracts={"TEST": spec or _spec()},
                   cost_multiplier=cost_multiplier, **cfg)

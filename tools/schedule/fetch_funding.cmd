@@ -4,7 +4,7 @@ rem RWA funding-history refresh entry (weekly, incremental).
 rem Normal operation: Task Scheduler \MarketOperator\MarketOperatorFunding runs
 rem weekly as  python.exe scripts\fetch_funding.py --source bitget --all-rwa
 rem   --days 90 --incremental   (absolute interpreter path, working dir = repo root).
-rem Scope: only RWA contracts passing config/live.json's universe volume floor.
+rem Scope: only RWA contracts passing config/zc_core.json's quality volume floor.
 rem First run backfills 90 days per symbol; later runs only fetch the tail.
 rem Output: data\raw\funding\{SYM}.csv (+ data\manifest.json) and
 rem   <log dir>\fetch_funding.log.

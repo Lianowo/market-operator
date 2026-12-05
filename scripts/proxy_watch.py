@@ -23,7 +23,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from market_operator import paths                                       # noqa: E402
+from market_operator import paths
+from market_operator.timeframes import MS_PER_SECOND
+
+_DEFAULT_PROXY_HOST = "127.0.0.1"
+_DEFAULT_PROXY_PORT = 7897
+_DEFAULT_PROXY_URL = f"http://{_DEFAULT_PROXY_HOST}:{_DEFAULT_PROXY_PORT}"
+_DEFAULT_PROBE_TIMEOUT_S = 2.0
 
 
 def proxy_endpoint(env: Mapping[str, str] | None = None) -> tuple[str, int]:
@@ -32,17 +38,17 @@ def proxy_endpoint(env: Mapping[str, str] | None = None) -> tuple[str, int]:
         src.get("MARKET_OPERATOR_PROXY")
         or src.get("https_proxy")
         or src.get("HTTPS_PROXY")
-        or "http://127.0.0.1:7897"
+        or _DEFAULT_PROXY_URL
     )
     parsed = urlparse(raw if "://" in raw else f"http://{raw}")
-    return parsed.hostname or "127.0.0.1", int(parsed.port or 7897)
+    return parsed.hostname or _DEFAULT_PROXY_HOST, int(parsed.port or _DEFAULT_PROXY_PORT)
 
 
 def probe(
     host: str,
     port: int,
     *,
-    timeout: float = 2.0,
+    timeout: float = _DEFAULT_PROBE_TIMEOUT_S,
     connect: Callable[[tuple[str, int], float], Any] | None = None,
 ) -> bool:
     opener = connect or socket.create_connection
@@ -65,7 +71,7 @@ def watch_once(
     host, port = proxy_endpoint(env)
     ok = probe(host, port, connect=connect)
     row: dict[str, Any] = {
-        "ts_ms": int(now_ms if now_ms is not None else time.time() * 1000),
+        "ts_ms": int(now_ms if now_ms is not None else time.time() * MS_PER_SECOND),
         "host": host,
         "port": port,
         "ok": ok,

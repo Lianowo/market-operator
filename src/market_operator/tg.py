@@ -1,27 +1,17 @@
-"""Telegram 双通道通知 + 高清黑白 K 线结构图表渲染器(实盘接入件)。
+"""Dual-channel Telegram notifier with monochrome K-line chart delivery.
 
-纪律:
-- **信号通道**(`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`):只发信号广播
-  (`signal`)。该机器人/群可以公开给他人订阅,因此**不得**出现账户规模、持仓
-  数量、下单失败、熔断、断线补做等运营信息;
-- **运营通道**(`TELEGRAM_TRADE_BOT_TOKEN` + `TELEGRAM_TRADE_CHAT_ID`):发成交 /
-  防线推进 / 平仓 / 日结 / 告警(`fill` / `daily` / `alert`)。未单独配置时由
-  `secrets_loader` 回退到信号机器人(不静默丢消息),runner 启动时会打印提示;
-- 通道由 `_KIND_CHANNEL` 一张表决定,调用方不再手写开关 —— 一张表就是唯一事实,
-  避免"某个告警走错房间";
-- 黑白 K 线图(`render_bw_kline_png`)与 Emoji 逐行关键信息在同一条消息内发送
-  (`sendPhoto` + `caption`);图上带原子水平位带(旧口径的平衡箱体)、事件区间(zone)、`±R` 标尺、
-  pivot 与入场/止损/目标位,读图即可回答"这笔交易在结构里的哪个位置";
-- 每一行仅一条关键信息,行首配 Emoji;
-- 渲染 + 上传都可放进后台队列(`png_factory`):实盘主循环只做一次
-  `put_nowait`,Pillow 与网络全部在守护线程,信号链路不被阻塞;
-- 异常完全吞吐隔离:发送/渲染失败只记 dropped,绝不 raise、绝不中断交易流程。
+Channel routing (explicit table ``_KIND_CHANNEL``, no implicit fallback to public):
+- ``signal`` channel (``TELEGRAM_BOT_TOKEN`` / ``TELEGRAM_CHAT_ID``): public signal cards only.
+- ``ops`` channel (``TELEGRAM_TRADE_BOT_TOKEN`` / ``TELEGRAM_TRADE_CHAT_ID``): fills, daily
+  rollups, alerts, and watch notices (falls back to signal bot only when trade bot is omitted).
+- Async worker mode offloads Pillow rendering and HTTP uploads off the trading loop;
+  ``flush(timeout_s)`` drains queued messages cleanly on shutdown.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import logging
 from pathlib import Path
@@ -36,13 +26,15 @@ import requests
 
 from .charts import (
     bar_gap_stats as _bar_gap_stats,
+)
+from .charts import (
     box_position_pct,
     box_position_text,
     render_bw_kline_png,
-    render_level_map_png,
     rr_multiple,
 )
 from .exceptions import NotificationError
+from .timeframes import MS_PER_SECOND
 
 _LOG = logging.getLogger(__name__)
 
@@ -51,9 +43,14 @@ API_PHOTO = "https://api.telegram.org/bot{token}/sendPhoto"
 RETRIES = 5
 RETRY_BACKOFF_S = 1.5
 TIMEOUT_S = 15
-MAX_LEN = 4000                   # Telegram 单条 4096;留出标签前缀余量
+MAX_LEN = 4000                   # Telegram limit is 4096; reserve headroom for header tag
 MAX_CAPTION_LEN = 1024
-RATE_LIMIT_WAIT_MAX_S = 60.0     # 429 的 retry_after 上限:再长也不傻等
+RATE_LIMIT_WAIT_MAX_S = 60.0
+_QUEUE_MAXSIZE = 256
+_HTTP_OK = 200
+_FLUSH_POLL_S = 0.05
+_MAX_ERR_MSG_LEN = 160
+_DEFAULT_CHART_BARS = 96
 
 _KIND_TAG: Mapping[str, str] = MappingProxyType({
     "signal": "信号",
@@ -63,17 +60,26 @@ _KIND_TAG: Mapping[str, str] = MappingProxyType({
     "watch": "关注状态",
 })
 
-CHANNEL_SIGNAL = "signal"      # 公开广播:只发信号
-CHANNEL_OPS = "ops"            # 私有运营:成交/日结/告警
+CHANNEL_SIGNAL = "signal"
+CHANNEL_OPS = "ops"
 
-# 唯一分流事实:消息类型 → 通道。新增消息类型必须在这里显式登记,
-# 不做"默认落到信号通道"的隐式回退(公开频道绝不能收到运营信息)。
 _KIND_CHANNEL: Mapping[str, str] = MappingProxyType({
     "signal": CHANNEL_SIGNAL,
     "fill": CHANNEL_OPS,
     "daily": CHANNEL_OPS,
     "alert": CHANNEL_OPS,
     "watch": CHANNEL_OPS,
+})
+
+_LEVEL_KINDS: Mapping[str, str] = MappingProxyType({
+    "SWING": "摆动",
+    "EQUAL": "齐平",
+    "FLIPPED": "极性互换",
+    "ORIGIN": "起点",
+})
+_LEVEL_ROLES: Mapping[str, str] = MappingProxyType({
+    "SUPPORT": "支撑",
+    "RESISTANCE": "阻力",
 })
 
 _WATCH_REASONS: Mapping[str, str] = MappingProxyType({
@@ -107,7 +113,7 @@ _FILL_NOTE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
 
 
 def split_text(text: str, limit: int = MAX_LEN) -> list[str]:
-    """按行切分长文本(单行超长才硬切),保证每条不超过 ``limit``。"""
+    """Split long text on line boundaries (hard-splitting single long lines) under ``limit``."""
     out: list[str] = []
     buf = ""
     for line in str(text).splitlines():
@@ -129,30 +135,29 @@ def split_text(text: str, limit: int = MAX_LEN) -> list[str]:
 
 
 def _retry_after_seconds(payload: object) -> float | None:
-    """从 Telegram 429 响应取 ``parameters.retry_after`` (秒);缺失/坏值 ⇒ None。"""
     if not isinstance(payload, Mapping):
         return None
     params = payload.get("parameters")
     if not isinstance(params, Mapping):
         return None
+    raw_after = params.get("retry_after")
+    if raw_after is None:
+        return None
     try:
-        after = float(params.get("retry_after"))  # type: ignore[arg-type]
+        after = float(raw_after)
     except (TypeError, ValueError):
         return None
-    if after <= 0.0:
-        return None
-    return min(after, RATE_LIMIT_WAIT_MAX_S)
+    return min(after, RATE_LIMIT_WAIT_MAX_S) if after > 0.0 else None
 
 
 def _retry_delay(attempt: int, retry_after: float | None) -> float:
-    """429 优先按服务端 retry_after;其余按线性退避。"""
     if retry_after is not None:
         return max(0.0, float(retry_after))
     return RETRY_BACKOFF_S * (attempt + 1)
 
 
 def public_event_label(event_id: str) -> str:
-    """公开频道只用白话,不写内部事件枚举。"""
+    """Human-readable public channel label (never exposes internal enum identifiers)."""
     eid = str(event_id or "").upper()
     if "REJECT" in eid:
         return "刺穿拒绝"
@@ -162,17 +167,137 @@ def public_event_label(event_id: str) -> str:
 
 
 def level_note_text(kind: object, role: object) -> str:
-    kinds = {"SWING": "摆动", "EQUAL": "齐平", "FLIPPED": "极性互换", "ORIGIN": "起点"}
-    roles = {"SUPPORT": "支撑", "RESISTANCE": "阻力"}
-    k = kinds.get(str(kind or "").upper(), "")
-    r = roles.get(str(role or "").upper(), "")
-    if k and r:
-        return f"{k}·{r}"
-    return k or r
+    k = _LEVEL_KINDS.get(str(kind or "").upper(), "")
+    r = _LEVEL_ROLES.get(str(role or "").upper(), "")
+    return f"{k}·{r}" if (k and r) else (k or r)
+
+
+def _format_signal_lines(
+    *,
+    symbol: str,
+    event_id: str,
+    side: str,
+    ref_price: float,
+    invalid: float,
+    tf_label: str,
+    bar_tf: str,
+    target_1: float | None,
+    exec_status: str,
+    decision_ts: int | None,
+    watch_details: Mapping[str, Any] | None,
+    price_context: Mapping[str, Any] | None,
+) -> tuple[list[str], int, int | None]:
+    long_side = side in ("long", "buy", "多")
+    dir_emoji = "🟢" if long_side else "🔴"
+    d_int = 1 if long_side else -1
+    dir_label = "做多 (LONG)" if long_side else "做空 (SHORT)"
+    entry_label = "关注参考价" if watch_details else "参考入场"
+
+    lines = [
+        f"📡 交易信号: {symbol}",
+        f"⏱️ 信号周期: {tf_label or 'HTF'}",
+    ]
+    if bar_tf and bar_tf != (tf_label or ""):
+        lines.append(f"🕯️ 图上周期: {bar_tf}")
+    event_txt = public_event_label(event_id)
+    if event_txt:
+        lines.append(f"📌 信号类型: {event_txt}")
+    lines.extend([
+        f"{dir_emoji} 交易方向: {dir_label}",
+        f"🎯 {entry_label}: {ref_price:.8g}",
+        f"🛡️ 止损防守: {invalid:.8g}",
+    ])
+    rr = rr_multiple(d_int, ref_price, invalid, target_1)
+    if target_1 is not None:
+        rr_txt = f" (R:R {rr:.2f})" if rr is not None else ""
+        lines.append(f"🏁 目标参考: {float(target_1):.8g}{rr_txt}")
+    if exec_status:
+        lines.append(f"🧭 处置: {exec_status}")
+
+    ctx_box_start_ts: int | None = None
+    if price_context is not None:
+        if price_context.get("box_start_ts") is not None:
+            try:
+                ctx_box_start_ts = int(price_context["box_start_ts"])
+            except (TypeError, ValueError):
+                ctx_box_start_ts = None
+        px, stamp = price_context.get("snapshot_price"), price_context.get("snapshot_ts")
+        if px is not None and stamp is not None:
+            sampled = datetime.fromtimestamp(int(stamp) / float(MS_PER_SECOND), tz=UTC).strftime("%m-%d %H:%M:%S UTC")
+            lines.append(f"💹 实时快照: {float(px):.8g} ({sampled})")
+    if watch_details:
+        for key, label in (("watch_price", "候选触发价"), ("prog_price", "观察失效价")):
+            value = watch_details.get(key)
+            if value is not None:
+                lines.append(f"👁️ {label}: {float(value):.8g}")
+        if watch_details.get("max_wait_hours") is not None:
+            lines.append(f"⌛ 观察窗口: {watch_details['max_wait_hours']} 小时")
+    if decision_ts:
+        try:
+            stamp_txt = datetime.fromtimestamp(int(decision_ts) / float(MS_PER_SECOND), tz=UTC).strftime("%m-%d %H:%M UTC")
+            lines.append(f"🕒 信号时间: {stamp_txt}")
+        except (TypeError, ValueError, OSError, OverflowError) as exc:
+            _LOG.debug("invalid decision_ts=%r: %s", decision_ts, exc)
+    return lines, d_int, ctx_box_start_ts
+
+
+def _format_fill_lines(
+    *,
+    symbol: str,
+    fill_kind: str,
+    qty: float,
+    price: float,
+    pnl: float | None,
+    note: str,
+    tf_label: str,
+    direction: int | None,
+    stop_price: float | None,
+    target_price: float | None,
+    box_lo: float | None,
+    box_hi: float | None,
+    entry_price: float | None,
+    price_label: str,
+) -> tuple[str, bool]:
+    is_update = price_label.startswith("参考价")
+    lines = [
+        f"⚡ {'持仓更新' if is_update else '交易执行'}: {symbol}",
+        f"🏷️ 动作类型: {fill_kind}",
+    ]
+    if tf_label:
+        lines.append(f"⏱️ 所属周期: {tf_label}")
+    lines.extend([
+        f"📦 {'持仓数量' if is_update else '成交数量'}: {qty:.8g}",
+        f"💵 {price_label}: {price:.8g}",
+    ])
+    if entry_price is not None:
+        lines.append(f"🎯 建仓均价: {entry_price:.8g}")
+    if direction in (-1, 1):
+        lines.append(f"🧭 持仓方向: {'多' if direction > 0 else '空'}")
+    if stop_price is not None:
+        lines.append(f"🛡️ 当前止损: {stop_price:.8g}")
+    if target_price is not None:
+        lines.append(f"🏁 结构目标: {target_price:.8g}")
+    if box_lo is not None and box_hi is not None:
+        lines.append(f"📦 水平带: [{float(box_lo):.8g}, {float(box_hi):.8g}]")
+        pos_txt = box_position_text(price if entry_price is None else entry_price, box_lo, box_hi)
+        if pos_txt:
+            lines.append(f"📍 入场带内: {pos_txt}")
+    if pnl is not None:
+        pnl_emoji = "💰" if pnl >= 0 else "💸"
+        lines.append(f"{pnl_emoji} 本次平仓估算盈亏: {pnl:+.2f} USDT（按当前记账口径，非整笔净收益）")
+    if note:
+        clean_note = str(note)
+        for src, dst in _FILL_NOTE_REPLACEMENTS:
+            clean_note = clean_note.replace(src, dst)
+        lines.append(f"📝 详情说明: {clean_note}")
+    body = "\n".join(lines)
+    if is_update:
+        body = "【持仓更新】\n" + body
+    return body, is_update
 
 
 class NotificationGuard:
-    """Runner boundary: notifier method failures cannot abort bookkeeping."""
+    """Runner boundary wrapper isolating notification failures from trading bookkeeping."""
 
     def __init__(self, notifier: Any) -> None:
         self._notifier = notifier
@@ -186,7 +311,7 @@ class NotificationGuard:
         def guarded(*args: Any, **kwargs: Any) -> Any:
             try:
                 return value(*args, **kwargs)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - notification boundary must isolate all errors
                 self.errors += 1
                 _LOG.warning("notification guard caught %s in %s: %s", type(exc).__name__, name, exc)
                 return False
@@ -195,7 +320,7 @@ class NotificationGuard:
 
 
 class TelegramNotifier:
-    """双通道发信器(公开信号 Bot + 私有运营 Bot) + 黑白 K 线图同条消息发送。"""
+    """Dual-channel Telegram sender (signal bot + ops bot) with async chart rendering."""
 
     def __init__(
         self,
@@ -225,7 +350,7 @@ class TelegramNotifier:
             self.session.proxies = {"http": str(proxy), "https": str(proxy)}
         self.async_mode = bool(async_mode)
         self._q: queue.Queue[tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any]] | None] = (
-            queue.Queue(maxsize=256)
+            queue.Queue(maxsize=_QUEUE_MAXSIZE)
         )
         if self.async_mode:
             t = threading.Thread(target=self._worker, name="tg-notifier", daemon=True)
@@ -233,20 +358,26 @@ class TelegramNotifier:
 
     @property
     def configured(self) -> bool:
-        """信号通道可用(公开广播的最低前提)。"""
         return bool(self._token and self._chat_id)
 
     @property
     def ops_configured(self) -> bool:
-        """运营通道可用(回退算可用:同一机器人也能收)。"""
         return bool(self._ops_token and self._ops_chat_id)
 
     @property
     def ops_channel_separate(self) -> bool:
-        """运营通道是否真的与信号通道分开(启动日志据此提示)。"""
         if not (self._ops_token and self._ops_chat_id):
             return False
         return self._ops_token != self._token or self._ops_chat_id != self._chat_id
+
+    def flush(self, timeout_s: float = 5.0) -> bool:
+        """Wait up to ``timeout_s`` for queued async notifications to drain."""
+        if not self.async_mode:
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while self._q.unfinished_tasks > 0 and time.monotonic() < deadline:
+            time.sleep(_FLUSH_POLL_S)
+        return self._q.unfinished_tasks == 0
 
     def _worker(self) -> None:
         while True:
@@ -257,7 +388,8 @@ class TelegramNotifier:
             try:
                 fn, args, kwargs = item
                 fn(*args, **kwargs)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - background worker must stay alive
+                _LOG.warning("telegram worker error: %s", exc)
                 self._record_miss("worker", exc)
             finally:
                 self._q.task_done()
@@ -273,20 +405,20 @@ class TelegramNotifier:
                 return False
         try:
             return bool(fn(*args, **kwargs))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - notification boundary must not raise
+            _LOG.warning("telegram dispatch error: %s", exc)
             self._record_miss("dispatch", exc)
             return False
 
     def _log_miss(self, kind: str, err: Exception) -> None:
-        """只落漏发明细,不动计数。"""
         if self.dropped_log is None:
             return
         try:
             self.dropped_log.parent.mkdir(parents=True, exist_ok=True)
             rec = {
-                "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "ts": datetime.now(UTC).isoformat(timespec="seconds"),
                 "kind": kind,
-                "err": f"{type(err).__name__}: {str(err)[:160]}",
+                "err": f"{type(err).__name__}: {str(err)[:_MAX_ERR_MSG_LEN]}",
             }
             with self.dropped_log.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -299,29 +431,25 @@ class TelegramNotifier:
         self._log_miss(kind, err)
 
     def flush_dropped_report(self) -> int:
-        """连接恢复后补报一次累计漏失;成功才清零,返回本次补报的条数。"""
+        """Report accumulated dropped notifications once delivery recovers."""
         with self._lock:
             count = self.dropped
             if count <= 0:
                 return 0
             self.dropped = 0
         try:
-            ok = self.send_alert(
-                f"⚠️ 此前 Telegram 连接故障\n📉 累计漏发 {count} 条消息(已补报)"
-            )
-        except Exception as exc:
+            ok = self.send_alert(f"⚠️ 此前 Telegram 连接故障\n📉 累计漏发 {count} 条消息(已补报)")
+        except Exception as exc:  # noqa: BLE001 - alert failure restores dropped count
             _LOG.debug("flush_dropped_report alert raised: %s", exc)
             ok = False
         if not ok:
             with self._lock:
-                # 减去本次补报失败自身可能多计的 1 条,保留并发新增的漏发数
                 extra = max(0, self.dropped - 1)
                 self.dropped = count + extra
             return 0
         return count
 
     def _maybe_report_drops(self) -> None:
-        """每成功投递一条就检查一次漏发账;0 ⇒ 不动。"""
         with self._lock:
             pending = self.dropped
         if pending > 0:
@@ -344,22 +472,19 @@ class TelegramNotifier:
                     post_kwargs["files"] = dict(files)
                 resp = self.session.post(url, **post_kwargs)
                 payload = resp.json()
-                if resp.status_code == 200 and payload.get("ok"):
+                if resp.status_code == _HTTP_OK and payload.get("ok"):
                     with self._lock:
                         self.sent += 1
                     return True, None
                 retry_after = _retry_after_seconds(payload)
-                last_err = NotificationError(
-                    f"{label} {resp.status_code}: {str(payload)[:160]}"
-                )
-            except Exception as exc:
+                last_err = NotificationError(f"{label} {resp.status_code}: {str(payload)[:_MAX_ERR_MSG_LEN]}")
+            except (requests.RequestException, ValueError, OSError) as exc:
                 last_err = exc
             if attempt + 1 < self.max_retries:
                 time.sleep(_retry_delay(attempt, retry_after))
         return False, last_err
 
     def _post_text_chunks(self, token: str, chat_id: str, kind: str, body: str) -> bool:
-        """按 Telegram 单条上限逐条发送;任一条失败即返回 False。"""
         ok = True
         for chunk in split_text(body, MAX_LEN):
             if not self._post_text_sync(token, chat_id, kind, chunk):
@@ -393,11 +518,7 @@ class TelegramNotifier:
         if not (token and chat_id):
             self._record_miss(kind, NotificationError("telegram 未配置"))
             return False
-        cap = (
-            caption
-            if len(caption) <= MAX_CAPTION_LEN
-            else caption[: MAX_CAPTION_LEN - 12] + "…[截断]"
-        )
+        cap = caption if len(caption) <= MAX_CAPTION_LEN else caption[: MAX_CAPTION_LEN - 12] + "…[截断]"
         ok, last_err = self._post_with_retry(
             API_PHOTO.format(token=token),
             data={"chat_id": chat_id, "caption": cap},
@@ -421,12 +542,12 @@ class TelegramNotifier:
         png_bytes: bytes | None,
         png_factory: Callable[[], bytes | None] | None,
     ) -> bool:
-        """先拿到图(必要时此刻才渲染)再发;渲染失败退回纯文本,不丢消息本身。"""
         png = png_bytes
         if png is None and png_factory is not None:
             try:
                 png = png_factory()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - chart render failure degrades to plain text
+                _LOG.warning("telegram chart render failed (%s): %s", kind, exc)
                 self._record_miss("render", exc)
                 png = None
         if png:
@@ -436,14 +557,12 @@ class TelegramNotifier:
                     self._maybe_report_drops()
                 return ok
             text_ok = self._post_text_chunks(token, chat_id, kind, body)
-            photo_ok = self._post_photo_sync(
-                token, chat_id, kind, "K线结构图（详见配套文字）", png
-            )
+            photo_ok = self._post_photo_sync(token, chat_id, kind, "K线结构图（详见配套文字）", png)
             return text_ok and photo_ok
         return self._post_text_chunks(token, chat_id, kind, body)
 
     def channel_of(self, kind: str) -> str:
-        """消息类型 → 通道(未知类型落运营通道)。"""
+        """Map message kind to channel (unknown kinds default safely to ``ops``)."""
         return _KIND_CHANNEL.get(kind, CHANNEL_OPS)
 
     def send(
@@ -455,24 +574,15 @@ class TelegramNotifier:
         png_bytes: bytes | None = None,
         png_factory: Callable[[], bytes | None] | None = None,
     ) -> bool:
-        """发信(图文同条消息 + 按类型分流通道);异常完全隔离,绝不 raise。"""
+        """Send text (and optional PNG) routed strictly by ``kind``."""
         chan = channel or self.channel_of(kind)
-        if chan == CHANNEL_SIGNAL:
-            token, chat_id = self._token, self._chat_id
-        else:
-            token, chat_id = self._ops_token, self._ops_chat_id
+        token, chat_id = (self._token, self._chat_id) if chan == CHANNEL_SIGNAL else (self._ops_token, self._ops_chat_id)
         tag = _KIND_TAG.get(kind, kind)
         prefix = "" if text.startswith("【") else f"【{tag}】\n"
         body = prefix + text
         if png_bytes or png_factory is not None:
-            return self._dispatch(
-                self._post_photo_or_render, token, chat_id, kind, body, png_bytes, png_factory
-            )
+            return self._dispatch(self._post_photo_or_render, token, chat_id, kind, body, png_bytes, png_factory)
         return self._dispatch(self._post_text_chunks, token, chat_id, kind, body)
-
-    # ------------------------------------------------------------------
-    # 四类模板(每行仅一条关键信息,行首配 Emoji;图文同条消息)
-    # ------------------------------------------------------------------
 
     def send_signal(
         self,
@@ -504,67 +614,28 @@ class TelegramNotifier:
         level_kind: str = "",
         level_role: str = "",
     ) -> bool:
-        """信号广播(公开通道):面向外部使用者的精简交易信号卡(隐藏内部算法细节与账户信息)。"""
+        """Broadcast a sanitized public signal card without internal algorithm or account details."""
         _ = (route, size_note, regime, level_kind, level_role)
-        long_side = side in ("long", "buy", "多")
-        dir_emoji = "🟢" if long_side else "🔴"
-        d_int = 1 if long_side else -1
-        dir_label = "做多 (LONG)" if long_side else "做空 (SHORT)"
-        entry_label = "关注参考价" if watch_details else "参考入场"
-        lines = [
-            f"📡 交易信号: {symbol}",
-            f"⏱️ 信号周期: {tf_label or 'HTF'}",
-        ]
-        if bar_tf and bar_tf != (tf_label or ""):
-            lines.append(f"🕯️ 图上周期: {bar_tf}")
-        event_txt = public_event_label(event_id)
-        if event_txt:
-            lines.append(f"📌 信号类型: {event_txt}")
-        lines.extend([
-            f"{dir_emoji} 交易方向: {dir_label}",
-            f"🎯 {entry_label}: {ref_price:.8g}",
-            f"🛡️ 止损防守: {invalid:.8g}",
-        ])
-        rr = rr_multiple(d_int, ref_price, invalid, target_1)
-        if target_1 is not None:
-            rr_txt = f" (R:R {rr:.2f})" if rr is not None else ""
-            lines.append(f"🏁 目标参考: {float(target_1):.8g}{rr_txt}")
-        if exec_status:
-            lines.append(f"🧭 处置: {exec_status}")
-        if price_context is not None:
-            if box_start_ts is None and price_context.get("box_start_ts") is not None:
-                try:
-                    box_start_ts = int(price_context["box_start_ts"])
-                except (TypeError, ValueError):
-                    box_start_ts = None
-            px, stamp = price_context.get("snapshot_price"), price_context.get("snapshot_ts")
-            if px is not None and stamp is not None:
-                sampled = datetime.fromtimestamp(int(stamp) / 1000, tz=timezone.utc).strftime(
-                    "%m-%d %H:%M:%S UTC"
-                )
-                lines.append(f"💹 实时快照: {float(px):.8g} ({sampled})")
-        if watch_details:
-            for key, label in (("watch_price", "候选触发价"), ("prog_price", "观察失效价")):
-                value = watch_details.get(key)
-                if value is not None:
-                    lines.append(f"👁️ {label}: {float(value):.8g}")
-            if watch_details.get("max_wait_hours") is not None:
-                lines.append(f"⌛ 观察窗口: {watch_details['max_wait_hours']} 小时")
-        if decision_ts:
-            try:
-                stamp_txt = datetime.fromtimestamp(
-                    int(decision_ts) / 1000.0, tz=timezone.utc
-                ).strftime("%m-%d %H:%M UTC")
-                lines.append(f"🕒 信号时间: {stamp_txt}")
-            except (TypeError, ValueError, OSError, OverflowError) as exc:
-                _LOG.debug("invalid decision_ts=%r: %s", decision_ts, exc)
+        lines, d_int, ctx_box_start_ts = _format_signal_lines(
+            symbol=symbol,
+            event_id=event_id,
+            side=side,
+            ref_price=ref_price,
+            invalid=invalid,
+            tf_label=tf_label,
+            bar_tf=bar_tf,
+            target_1=target_1,
+            exec_status=exec_status,
+            decision_ts=decision_ts,
+            watch_details=watch_details,
+            price_context=price_context,
+        )
+        eff_box_start_ts = box_start_ts if box_start_ts is not None else ctx_box_start_ts
         return self.send(
             "signal",
             "\n".join(lines),
             png_factory=self._signal_png_factory(
                 symbol=symbol,
-                event_id=event_id,
-                side=side,
                 tf_label=tf_label,
                 bar_tf=bar_tf,
                 bars=bars,
@@ -579,13 +650,12 @@ class TelegramNotifier:
                 pivots=pivots,
                 atr=atr,
                 direction=d_int,
-                box_start_ts=box_start_ts,
+                box_start_ts=eff_box_start_ts,
             ),
         )
 
     @staticmethod
     def _signal_png_factory(**kw: Any) -> Callable[[], bytes | None] | None:
-        """仅当真有 K 线时才建渲染闭包(无 K 线 ⇒ None ⇒ 纯文本发送)。"""
         bars = kw.get("bars")
         if not bars:
             return None
@@ -614,7 +684,7 @@ class TelegramNotifier:
                 zone_touches=kw["zone_touches"],
                 pivots=kw["pivots"],
                 atr=kw["atr"],
-                max_bars=96,
+                max_bars=_DEFAULT_CHART_BARS,
                 box_start_ts=kw.get("box_start_ts"),
                 public_mode=True,
             )
@@ -647,44 +717,23 @@ class TelegramNotifier:
         level_kind: str = "",
         level_role: str = "",
     ) -> bool:
-        """成交通知(运营通道,附黑白 K 线证据图)。"""
-        is_update = price_label.startswith("参考价")
-        lines = [
-            f"⚡ {'持仓更新' if is_update else '交易执行'}: {symbol}",
-            f"🏷️ 动作类型: {fill_kind}",
-        ]
-        if tf_label:
-            lines.append(f"⏱️ 所属周期: {tf_label}")
-        lines.extend([
-            f"📦 {'持仓数量' if is_update else '成交数量'}: {qty:.8g}",
-            f"💵 {price_label}: {price:.8g}",
-        ])
-        if entry_price is not None:
-            lines.append(f"🎯 建仓均价: {entry_price:.8g}")
-        if direction in (-1, 1):
-            lines.append(f"🧭 持仓方向: {'多' if direction > 0 else '空'}")
-        if stop_price is not None:
-            lines.append(f"🛡️ 当前止损: {stop_price:.8g}")
-        if target_price is not None:
-            lines.append(f"🏁 结构目标: {target_price:.8g}")
-        if box_lo is not None and box_hi is not None:
-            lines.append(f"📦 水平带: [{float(box_lo):.8g}, {float(box_hi):.8g}]")
-            pos_txt = box_position_text(
-                price if entry_price is None else entry_price, box_lo, box_hi
-            )
-            if pos_txt:
-                lines.append(f"📍 入场带内: {pos_txt}")
-        if pnl is not None:
-            pnl_emoji = "💰" if pnl >= 0 else "💸"
-            lines.append(
-                f"{pnl_emoji} 本次平仓估算盈亏: {pnl:+.2f} USDT（按当前记账口径，非整笔净收益）"
-            )
-        if note:
-            clean_note = str(note)
-            for src, dst in _FILL_NOTE_REPLACEMENTS:
-                clean_note = clean_note.replace(src, dst)
-            lines.append(f"📝 详情说明: {clean_note}")
-
+        """Send an operational fill / position-update notification with optional K-line chart."""
+        body, _is_update = _format_fill_lines(
+            symbol=symbol,
+            fill_kind=fill_kind,
+            qty=qty,
+            price=price,
+            pnl=pnl,
+            note=note,
+            tf_label=tf_label,
+            direction=direction,
+            stop_price=stop_price,
+            target_price=target_price,
+            box_lo=box_lo,
+            box_hi=box_hi,
+            entry_price=entry_price,
+            price_label=price_label,
+        )
         png_factory: Callable[[], bytes | None] | None = None
         if bars:
             note_txt = level_note_text(level_kind, level_role)
@@ -706,15 +755,12 @@ class TelegramNotifier:
                     zone_hi=zone_hi,
                     pivots=pivots,
                     atr=atr,
-                    max_bars=96,
+                    max_bars=_DEFAULT_CHART_BARS,
                     box_start_ts=box_start_ts,
                     level_note=note_txt,
                 )
 
             png_factory = _render_fill
-        body = "\n".join(lines)
-        if is_update:
-            body = "【持仓更新】\n" + body
         return self.send("fill", body, png_factory=png_factory)
 
     def send_watch(self, symbol: str, tf_label: str, status: str, reason: str) -> bool:
@@ -736,7 +782,6 @@ class TelegramNotifier:
         n_positions: int,
         drawdown_frac: float,
     ) -> bool:
-        """日结走运营通道:账户权益/持仓数属于私有信息,绝不进公开信号群。"""
         lines = [
             f"📅 结算日期: {date}",
             f"🏦 账户权益: {equity:.2f} USDT",
@@ -749,7 +794,6 @@ class TelegramNotifier:
         return self.send("daily", "\n".join(lines))
 
     def send_alert(self, text: str) -> bool:
-        """告警走运营通道(熔断/断线/下单失败都是运营信息,不能广播)。"""
         lines = [
             line
             if line.strip().startswith(("⚠️", "🚨", "📉", "🛡️", "❗"))
@@ -769,7 +813,6 @@ __all__ = [
     "box_position_pct",
     "box_position_text",
     "render_bw_kline_png",
-    "render_level_map_png",
     "rr_multiple",
     "split_text",
 ]

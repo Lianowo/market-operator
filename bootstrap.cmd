@@ -1,7 +1,9 @@
 @echo off
-rem Cross-Windows one-command bootstrap. Double-click or run:
-rem   bootstrap.cmd            -> bootstrap --update (pull + install + doctor + start + warmup + TG)
-rem   bootstrap.cmd doctor     -> any `mo` subcommand (no implicit update)
+rem Cross-Windows one-command environment bootstrap & `mo` CLI wrapper.
+rem Usage:
+rem   bootstrap.cmd                                        -> create .venv, install editable, run `mo status`
+rem   bootstrap.cmd run --mode paper --profile snowball --once
+rem   bootstrap.cmd run --mode live --profile snowball
 setlocal EnableExtensions
 cd /d "%~dp0"
 
@@ -40,7 +42,7 @@ if not exist ".venv\.mo-ready" (
 )
 
 if "%~1"=="" (
-  "%VPY%" scripts\mo.py bootstrap --update
+  "%VPY%" scripts\mo.py status
 ) else (
   "%VPY%" scripts\mo.py %*
 )

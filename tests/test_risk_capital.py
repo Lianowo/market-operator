@@ -27,8 +27,13 @@ def _spec() -> ContractSpec:
 
 
 def _broker(equity: float = 1000.0, **kw) -> Broker:
-    cfg = dict(risk_frac=0.05, leverage_cap=20.0, taker_fee=0.0006,
-               slippage_per_side=0.0002, funding_per_8h=0.0001)
+    cfg = {
+        "risk_frac": 0.05,
+        "leverage_cap": 20.0,
+        "taker_fee": 0.0006,
+        "slippage_per_side": 0.0002,
+        "funding_per_8h": 0.0001,
+    }
     cfg.update(kw)
     return Broker(equity, contracts={"A": _spec(), "B": _spec()}, **cfg)
 

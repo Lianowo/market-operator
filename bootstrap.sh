@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Cross-Unix one-command bootstrap. Usage:
-#   ./bootstrap.sh            -> bootstrap --update (pull + install + doctor + start + warmup + TG)
-#   ./bootstrap.sh doctor     -> any `mo` subcommand (no implicit update)
+# Cross-Unix one-command environment bootstrap & `mo` CLI wrapper.
+# Usage:
+#   ./bootstrap.sh                                        -> create .venv, install editable, run `mo status`
+#   ./bootstrap.sh run --mode paper --profile snowball --once
+#   ./bootstrap.sh run --mode live --profile snowball
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -30,6 +32,6 @@ if [ ! -f ".venv/.mo-ready" ]; then
 fi
 
 if [ "$#" -eq 0 ]; then
-  set -- bootstrap --update
+  set -- status
 fi
 exec "$VPY" scripts/mo.py "$@"

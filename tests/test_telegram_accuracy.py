@@ -1,8 +1,8 @@
 """Offline notification contracts; never connects to Telegram."""
-import threading
 import queue
+import threading
 
-from market_operator.tg import TelegramNotifier, NotificationGuard, CHANNEL_OPS
+from market_operator.tg import CHANNEL_OPS, NotificationGuard, TelegramNotifier
 
 
 def notifier():
@@ -76,9 +76,11 @@ def test_bw_chart_pure_price_action_ignores_volume_and_renders_cleanly():
     flat = render_bw_kline_png(base, symbol="BTCUSDT", tf_label="2h",
                                title_tag="SIGNAL")
     spiky = render_bw_kline_png(
-        base[:-1] + [(base[-1][0], base[-1][1], base[-1][2], base[-1][3],
-                      base[-1][4], 1200.0)],
-        symbol="BTCUSDT", tf_label="2h", title_tag="SIGNAL")
+        [*base[:-1], (base[-1][0], base[-1][1], base[-1][2], base[-1][3], base[-1][4], 1200.0)],
+        symbol="BTCUSDT",
+        tf_label="2h",
+        title_tag="SIGNAL",
+    )
     assert flat and spiky
     assert flat == spiky                      # 纯K线图表不受成交量干扰
 
@@ -321,5 +323,28 @@ def test_photo_failure_with_text_fallback_counts_at_most_one_drop(monkeypatch):
     n2.max_retries = 1
     assert n2._post_photo_sync("TOK", "CHAT", "fill", "cap", b"png") is False
     assert n2.dropped == 1
+
+
+def test_telegram_notifier_flush_drains_async_queue():
+    """Verify TelegramNotifier.flush() drains queued async messages cleanly on shutdown."""
+    sess = _Session([_Resp(200, {"ok": True}), _Resp(200, {"ok": True})])
+    n_sync = TelegramNotifier(
+        {"TELEGRAM_BOT_TOKEN": "SIG", "TELEGRAM_CHAT_ID": "PUBLIC"},
+        session=sess,
+        async_mode=False,
+    )
+    assert n_sync.flush(timeout_s=0.5) is True
+
+    n_async = TelegramNotifier(
+        {"TELEGRAM_BOT_TOKEN": "SIG", "TELEGRAM_CHAT_ID": "PUBLIC"},
+        session=sess,
+        async_mode=True,
+    )
+    assert n_async.send_alert("shutdown-1") is True
+    assert n_async.send_alert("shutdown-2") is True
+    assert n_async.flush(timeout_s=2.0) is True
+    assert len(sess.posts) == 2
+    n_async._q.put_nowait(None)
+
 
 
